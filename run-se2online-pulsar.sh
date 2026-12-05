@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Everything is wrapped in { ... } so bash reads the whole file before running it.
+# Replacing this file while the server runs then cannot break the running copy.
+{
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAME2_DIR="${SE2_GAME2_DIR:-$ROOT/steamapps/common/SpaceEngineers2/Game2}"
@@ -42,9 +45,9 @@ JSON
   mv -n -- "$CONFIG_TMP" "$CONFIG"
   if [[ -e "$CONFIG_TMP" ]]; then
     rm -f -- "$CONFIG_TMP"
-    echo "server.json a été recréé entre-temps; le fichier existant est conservé."
+    echo "server.json was created by something else in the meantime; keeping the existing file."
   else
-    echo "server.json absent; configuration par défaut recréée dans $CONFIG."
+    echo "server.json missing; default configuration recreated at $CONFIG."
   fi
 fi
 
@@ -68,11 +71,11 @@ seed_steamcmd_bootstrap_packages() {
   done
   if [[ ! -s "$manifest" ]] || ! grep -Fq '"steamrt64"' "$manifest"; then
     tmp="$manifest.download"
-    echo "Récupération du manifeste SteamCMD depuis client-update.steamstatic.com."
+    echo "Fetching SteamCMD manifest from client-update.steamstatic.com."
     if ! curl -fsSL --retry 3 --connect-timeout 15 \
       https://client-update.steamstatic.com/steam_cmd_steamrt64 -o "$tmp"; then
       rm -f "$tmp"
-      echo "ERROR: impossible de récupérer le manifeste SteamCMD."
+      echo "ERROR: could not fetch the SteamCMD manifest."
       return 1
     fi
     mv -f "$tmp" "$manifest"
@@ -87,16 +90,16 @@ seed_steamcmd_bootstrap_packages() {
       continue
     fi
 
-    echo "Récupération du paquet SteamCMD $name depuis media.steampowered.com."
+    echo "Fetching SteamCMD package $name from media.steampowered.com."
     if ! curl -fL --retry 3 --connect-timeout 15 \
       "https://media.steampowered.com/client/$name" -o "$tmp"; then
       rm -f "$tmp"
-      echo "ERROR: téléchargement impossible pour $name."
+      echo "ERROR: download failed for $name."
       return 1
     fi
     if ! printf '%s  %s\n' "$hash" "$tmp" | sha256sum -c --status; then
       rm -f "$tmp"
-      echo "ERROR: empreinte invalide pour le paquet SteamCMD $name."
+      echo "ERROR: invalid checksum for SteamCMD package $name."
       return 1
     fi
     mv -f "$tmp" "$package_dir/$name"
@@ -122,10 +125,10 @@ seed_steamcmd_bootstrap_packages() {
   ' "$manifest")
 
   if [[ "$parsed" -eq 0 ]]; then
-    echo "ERROR: aucun paquet SteamCMD exploitable dans le manifeste."
+    echo "ERROR: no usable SteamCMD package found in the manifest."
     return 1
   fi
-  echo "Paquets bootstrap SteamCMD vérifiés : $parsed."
+  echo "SteamCMD bootstrap packages verified: $parsed."
 }
 
 # SteamCMD writes into the existing game folder. Keep its app manifest and update
@@ -145,20 +148,20 @@ if [[ -e "$UPDATE_BLOCKED" ]]; then
     NOW="$(date +%s)"
     if [[ "$BLOCKED_AT" =~ ^[0-9]+$ ]] && (( NOW - BLOCKED_AT < UPDATE_RETRY_COOLDOWN_SECONDS )); then
       RETRY_IN=$((UPDATE_RETRY_COOLDOWN_SECONDS - (NOW - BLOCKED_AT)))
-      echo "ERROR: tentative Steam précédente échouée; nouvelle tentative automatique dans environ $(( (RETRY_IN + 59) / 60 )) min."
-      echo "Le changement de compte ou d'image autorise immédiatement une nouvelle tentative. Journal: $UPDATE_LOG"
+      echo "ERROR: previous Steam attempt failed; automatic retry in about $(( (RETRY_IN + 59) / 60 )) min."
+      echo "Changing the Steam account or the image allows an immediate retry. Log: $UPDATE_LOG"
       exit 0
     fi
-    echo "Délai de sécurité écoulé; nouvelle tentative Steam automatique."
+    echo "Cooldown elapsed; retrying Steam automatically."
     rm -f "$UPDATE_BLOCKED"
   fi
   if [[ -e "$UPDATE_BLOCKED" ]]; then
-    echo "Nouvelle image ou nouveau compte Steam détecté; nouvel essai de mise à jour autorisé."
+    echo "New image or Steam account detected; update retry allowed."
     rm -f "$UPDATE_BLOCKED"
   fi
 fi
 if [[ ! -x "$STEAMCMD_BIN" ]]; then
-  echo "ERROR: SteamCMD absent de l'image ($STEAMCMD_BIN). Reconstruis l'image Docker locale."
+  echo "ERROR: SteamCMD missing from the image ($STEAMCMD_BIN). Rebuild the local Docker image."
   exit 2
 fi
 # Pterodactyl runs this image with a read-only root filesystem. SteamCMD's
@@ -170,7 +173,7 @@ STEAMCMD_IMAGE_BUILD_ID="${STEAMCMD_BUILD_ID:-unknown}"
 STEAMCMD_IMAGE_BUILD_MARKER="$STEAMCMD_RUNTIME_BIN/.image-build-id"
 if [[ ! -x "$STEAMCMD_RUNTIME_BIN/steamcmd.sh" ]] || \
    [[ "$(cat "$STEAMCMD_IMAGE_BUILD_MARKER" 2>/dev/null || true)" != "$STEAMCMD_IMAGE_BUILD_ID" ]]; then
-  echo "Initialisation de SteamCMD dans le volume persistant du serveur."
+  echo "Initializing SteamCMD in the server's persistent volume."
   mkdir -p "$STEAMCMD_RUNTIME_BIN"
   cp -R "$(dirname "$STEAMCMD_IMAGE_BIN")/." "$STEAMCMD_RUNTIME_BIN/"
   printf '%s\n' "$STEAMCMD_IMAGE_BUILD_ID" > "$STEAMCMD_IMAGE_BUILD_MARKER"
@@ -197,39 +200,69 @@ if [[ -f "$SOURCE_MANIFEST" && ! -f "$TARGET_MANIFEST" ]]; then
   cp "$SOURCE_MANIFEST" "$TARGET_MANIFEST"
 fi
 
-echo "Vérification Steam de SE2 (AppID 1133870) dans $GAME_ROOT; aucun dossier de jeu secondaire."
+echo "Checking SE2 (AppID 1133870) via Steam in $GAME_ROOT; no secondary game folder."
 echo "SteamCMD platform: $STEAM_PLATFORM"
 : > "$UPDATE_LOG"
 STEAMCMD_OK=0
-STEAM_LOGIN_ARGS=(+login anonymous)
 STEAM_NO_PROMPT=1
-if [[ -n "${STEAM_USERNAME:-}" ]]; then
-  if [[ -z "${STEAM_PASSWORD:-}" ]]; then
-    echo "ERROR: STEAM_USERNAME est renseigné mais STEAM_PASSWORD est vide."
-    exit 2
+
+# Credentials are NOT passed on the SteamCMD command line. Special characters
+# ($ ! ; ' ( ) { } : spaces ...) get mangled there. Instead they go into a
+# private SteamCMD script file where every value is wrapped in double quotes.
+# The file lives in /tmp only (never on the persistent volume) and is deleted
+# right after SteamCMD finishes.
+STEAM_USER="${STEAM_USERNAME:-}"
+STEAM_PASS="${STEAM_PASSWORD:-}"
+STEAM_GUARD="${STEAM_GUARD_CODE:-}"
+# Panel fields sometimes carry a trailing CR/newline from copy & paste.
+STEAM_USER="${STEAM_USER%$'\r'}"; STEAM_USER="${STEAM_USER%$'\n'}"
+STEAM_PASS="${STEAM_PASS%$'\r'}"; STEAM_PASS="${STEAM_PASS%$'\n'}"
+STEAM_GUARD="${STEAM_GUARD//[[:space:]]/}"
+
+steam_value_ok() {
+  # SteamCMD's script parser has no escape for a double quote inside a quoted
+  # value, and a line break would end the command.
+  local name="$1" value="$2"
+  if [[ "$value" == *'"'* ]]; then
+    echo "ERROR: $name contains a double quote (\"). SteamCMD cannot read that character in any form."
+    echo "Either change that character, or leave $name empty and type it into the console when SteamCMD asks (see below)."
+    return 1
   fi
-  STEAM_LOGIN_ARGS=(+login "$STEAM_USERNAME" "$STEAM_PASSWORD")
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    echo "ERROR: $name contains a line break."
+    return 1
+  fi
+  return 0
+}
+
+if [[ -n "$STEAM_USER" ]]; then
+  steam_value_ok "STEAM_USERNAME" "$STEAM_USER" || exit 2
+  steam_value_ok "STEAM_PASSWORD" "$STEAM_PASS" || exit 2
+  steam_value_ok "STEAM_GUARD_CODE" "$STEAM_GUARD" || exit 2
   if [[ -z "${STEAMCMD_HOME:-}" ]]; then
-    STEAM_ACCOUNT_HOME="$(printf '%s' "$STEAM_USERNAME" | sha256sum | cut -c1-16)"
+    STEAM_ACCOUNT_HOME="$(printf '%s' "$STEAM_USER" | sha256sum | cut -c1-16)"
     export STEAMCMD_HOME="$ROOT/.steamcmd-home/account-$STEAM_ACCOUNT_HOME"
   fi
-  if [[ -n "${STEAM_GUARD_CODE:-}" ]]; then
-    STEAM_LOGIN_ARGS+=("$STEAM_GUARD_CODE")
-  else
-    # Leave SteamCMD stdin interactive so its Steam Guard prompt can be answered
-    # directly from the Pterodactyl console on first login.
+  if [[ -z "$STEAM_PASS" ]]; then
+    # No password in the panel: SteamCMD uses its cached login if one exists,
+    # otherwise it asks for the password in the console.
     STEAM_NO_PROMPT=0
-    echo "Steam Guard sera demandé dans la console Pterodactyl si nécessaire."
+    echo "No Steam password set; using the saved Steam login, or SteamCMD will ask for the password in the console."
   fi
-  echo "Connexion Steam avec le compte configuré dans les variables Pterodactyl."
-elif [[ -n "${STEAM_PASSWORD:-}" || -n "${STEAM_GUARD_CODE:-}" ]]; then
-  echo "ERROR: renseigne STEAM_USERNAME avec le mot de passe ou le code Steam Guard."
+  if [[ -z "$STEAM_GUARD" ]]; then
+    # Keep stdin interactive so a Steam Guard prompt can be answered from the console.
+    STEAM_NO_PROMPT=0
+    echo "If Steam Guard asks for a code, type it into the console (or approve the login in the Steam app)."
+  fi
+  echo "Logging in to Steam as '$STEAM_USER'."
+elif [[ -n "$STEAM_PASS" || -n "$STEAM_GUARD" ]]; then
+  echo "ERROR: set STEAM_USERNAME together with the password or Steam Guard code."
   exit 2
 else
   if [[ -z "${STEAMCMD_HOME:-}" ]]; then
     export STEAMCMD_HOME="$ROOT/.steamcmd-home/anonymous"
   fi
-  echo "Aucun compte configuré; essai de connexion anonyme à Steam."
+  echo "No Steam account configured; trying anonymous Steam login."
 fi
 mkdir -p "$STEAMCMD_HOME"
 # SteamCMD keeps bootstrap install state in HOME/Steam/package separately from
@@ -253,7 +286,7 @@ steamcmd_persist_home() {
   if [[ -n "${STEAMCMD_RUNTIME_HOME:-}" && -d "$STEAMCMD_RUNTIME_HOME" ]]; then
     mkdir -p "$STEAMCMD_PERSISTENT_HOME"
     cp -R "$STEAMCMD_RUNTIME_HOME/." "$STEAMCMD_PERSISTENT_HOME/" || \
-      echo "WARNING: impossible de recopier entièrement l'état SteamCMD dans $STEAMCMD_PERSISTENT_HOME" >&2
+      echo "WARNING: could not fully copy SteamCMD state back to $STEAMCMD_PERSISTENT_HOME" >&2
   fi
 }
 steamcmd_sync_home() {
@@ -272,7 +305,7 @@ steamcmd_warmup() {
   for warmup_attempt in 1 2; do
     attempt_log="$ROOT/.steamcmd-bootstrap-attempt.log"
     : > "$attempt_log"
-    echo "Préparation de SteamCMD avant la mise à jour du jeu (étape $warmup_attempt/2)."
+    echo "Preparing SteamCMD before the game update (step $warmup_attempt/2)."
     set +e
     HOME="$STEAMCMD_HOME" "$STEAMCMD_BIN" +quit 2>&1 | tee -a "$STEAMCMD_BOOTSTRAP_LOG" "$attempt_log"
     status=${PIPESTATUS[0]}
@@ -282,7 +315,7 @@ steamcmd_warmup() {
       return 0
     fi
     if [[ $warmup_attempt -eq 1 ]]; then
-      echo "SteamCMD n'a pas encore atteint sa console; vérification et récupération de ses paquets bootstrap."
+      echo "SteamCMD did not reach its console yet; checking and recovering its bootstrap packages."
       seed_steamcmd_bootstrap_packages || true
     fi
   done
@@ -294,32 +327,97 @@ steamcmd_warmup() {
 # launch. The app_update retry path below still performs recovery if Valve has
 # published a new SteamCMD bootstrap since the marker was written.
 if [[ -f "$STEAMCMD_WARMUP_MARKER" ]]; then
-  echo "Préparation SteamCMD déjà effectuée pour cette image et ce compte; contrôle des mises à jour du jeu."
+  echo "SteamCMD already prepared for this image and account; checking for game updates."
 else
   if ! steamcmd_warmup; then
     printf '%s\n%s\n' "$STEAMCMD_BOOTSTRAP_ID" "$(date +%s)" > "$UPDATE_BLOCKED"
-    echo "ERROR: SteamCMD n'a pas terminé son démarrage autonome. Journal: $STEAMCMD_BOOTSTRAP_LOG"
+    echo "ERROR: SteamCMD did not finish its standalone startup. Log: $STEAMCMD_BOOTSTRAP_LOG"
     exit 0
   fi
   : > "$STEAMCMD_WARMUP_MARKER"
 fi
 
+# Private folder for the SteamCMD script holding the credentials.
+STEAM_SCRIPT_DIR="$(mktemp -d /tmp/se2-steamlogin.XXXXXX)"
+chmod 0700 "$STEAM_SCRIPT_DIR"
+STEAM_SCRIPT="$STEAM_SCRIPT_DIR/update.txt"
+steam_script_cleanup() {
+  rm -rf -- "$STEAM_SCRIPT_DIR" 2>/dev/null || true
+}
+trap 'steam_script_cleanup; steamcmd_sync_home' EXIT
+
+write_steam_script() {
+  local login_line
+  if [[ -z "$STEAM_USER" ]]; then
+    login_line='login anonymous'
+  else
+    login_line="login \"$STEAM_USER\""
+    if [[ -n "$STEAM_PASS" ]]; then
+      login_line+=" \"$STEAM_PASS\""
+      [[ -n "$STEAM_GUARD" ]] && login_line+=" \"$STEAM_GUARD\""
+    fi
+  fi
+  (
+    umask 077
+    {
+      printf '@ShutdownOnFailedCommand 1\n'
+      [[ "$STEAM_NO_PROMPT" -eq 1 ]] && printf '@NoPromptForPassword 1\n'
+      printf '@sSteamCmdForcePlatformType windows\n'
+      printf 'force_install_dir "%s"\n' "$GAME_ROOT"
+      printf '%s\n' "$login_line"
+      printf 'app_update 1133870\n'
+      printf 'quit\n'
+    } > "$STEAM_SCRIPT"
+  )
+}
+
+# Remove the password from the log file in case SteamCMD ever echoes it.
+scrub_secret_from_log() {
+  [[ -n "$STEAM_PASS" && -f "$UPDATE_LOG" ]] || return 0
+  SE2_SECRET="$STEAM_PASS" python3 - "$UPDATE_LOG" <<'PY' 2>/dev/null || true
+import os, sys
+p = sys.argv[1]; s = os.environ["SE2_SECRET"]
+with open(p, "r", encoding="utf-8", errors="surrogateescape") as f: data = f.read()
+if s in data:
+    with open(p, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(data.replace(s, "********"))
+PY
+}
+
+# Steam marks a complete, up-to-date install with StateFlags "4" in the app manifest.
+app_fully_installed() {
+  local m="$GAME_ROOT/steamapps/appmanifest_1133870.acf"
+  [[ -f "$m" ]] && grep -Eq '"StateFlags"[[:space:]]+"4"' "$m"
+}
+
 for attempt in 1 2; do
   if [[ $attempt -eq 2 ]]; then
-    echo "SteamCMD s’est fermé sans confirmer SE2; nouvel essai unique après son auto-mise à jour."
+    echo "SteamCMD exited without confirming SE2; one more attempt after its self-update."
   fi
+  write_steam_script
   set +e
-  STEAMCMD_ARGS=(+@ShutdownOnFailedCommand 1)
   if [[ "$STEAM_NO_PROMPT" -eq 1 ]]; then
-    STEAMCMD_ARGS+=(+@NoPromptForPassword 1)
+    HOME="$STEAMCMD_HOME" "$STEAMCMD_BIN" +runscript "$STEAM_SCRIPT" 2>&1 | tee -a "$UPDATE_LOG"
+    STEAMCMD_STATUS=${PIPESTATUS[0]}
+  else
+    # Interactive mode (password and/or Steam Guard typed into the console).
+    # SteamCMD must talk to the console directly: through a pipe its
+    # "password:" / "Steam Guard code:" prompt stays invisible and it seems to hang.
+    echo "=================================================================="
+    echo " Interactive Steam login. If nothing happens after"
+    echo " 'Cached credentials not found.', SteamCMD is waiting for input:"
+    echo " type your Steam PASSWORD into the console and press Enter,"
+    echo " then the Steam Guard code if asked (or approve in the Steam app)."
+    echo "=================================================================="
+    echo "(interactive SteamCMD run; output is shown in the console only)" >> "$UPDATE_LOG"
+    HOME="$STEAMCMD_HOME" "$STEAMCMD_BIN" +runscript "$STEAM_SCRIPT"
+    STEAMCMD_STATUS=$?
+    echo "Steam Console Client (interactive run)" >> "$UPDATE_LOG"
   fi
-  STEAMCMD_ARGS+=(+@sSteamCmdForcePlatformType windows +force_install_dir "$GAME_ROOT" \
-    "${STEAM_LOGIN_ARGS[@]}" +app_update 1133870 +quit)
-  HOME="$STEAMCMD_HOME" "$STEAMCMD_BIN" "${STEAMCMD_ARGS[@]}" 2>&1 | tee -a "$UPDATE_LOG"
-  STEAMCMD_STATUS=${PIPESTATUS[0]}
   set -e
+  rm -f -- "$STEAM_SCRIPT"
+  scrub_secret_from_log
   steamcmd_persist_home
-  if [[ $STEAMCMD_STATUS -eq 0 ]] && grep -Fq "Success! App '1133870'" "$UPDATE_LOG"; then
+  if [[ $STEAMCMD_STATUS -eq 0 ]] && { grep -Fq "Success! App '1133870'" "$UPDATE_LOG" || app_fully_installed; }; then
     STEAMCMD_OK=1
     break
   fi
@@ -333,7 +431,7 @@ for attempt in 1 2; do
       seed_steamcmd_bootstrap_packages || true
       if ! steamcmd_warmup; then
         printf '%s\n%s\n' "$STEAMCMD_BOOTSTRAP_ID" "$(date +%s)" > "$UPDATE_BLOCKED"
-        echo "ERROR: SteamCMD n'a pas terminé sa mise à jour bootstrap après récupération des paquets. Journal: $STEAMCMD_BOOTSTRAP_LOG"
+        echo "ERROR: SteamCMD did not finish its bootstrap update after recovering packages. Log: $STEAMCMD_BOOTSTRAP_LOG"
         exit 0
       fi
     fi
@@ -343,24 +441,27 @@ for attempt in 1 2; do
 done
 if [[ $STEAMCMD_OK -ne 1 ]]; then
   printf '%s\n%s\n' "$STEAMCMD_BOOTSTRAP_ID" "$(date +%s)" > "$UPDATE_BLOCKED"
-  echo "ERROR: SteamCMD n'a pas confirmé la mise à jour. Le serveur ne démarre pas pour éviter une installation incomplète et les redémarrages en boucle."
-  echo "Consulte $UPDATE_LOG; nouvel essai automatique après 15 min, ou immédiatement après changement d'image ou de compte."
+  echo "ERROR: SteamCMD did not confirm the update. Not starting the server to avoid an incomplete install and restart loops."
+  echo "See $UPDATE_LOG; automatic retry after 15 min, or immediately after changing the image or Steam account."
   exit 0
 fi
 rm -f "$UPDATE_BLOCKED"
+steam_script_cleanup
+# The game process does not need the Steam credentials; keep them out of its environment.
+unset STEAM_PASSWORD STEAM_GUARD_CODE STEAM_PASS STEAM_GUARD
 
 for f in "$PULSAR_BIN" "$GAME2_DIR/SpaceEngineers2.exe" "$GAME2_DIR/SpaceEngineers2.dll" "$GAME2_DIR/VRage.Core.dll" "$CONFIG"; do
-  if [[ ! -f "$f" ]]; then echo "ERROR: fichier requis absent: $f"; exit 2; fi
+  if [[ ! -f "$f" ]]; then echo "ERROR: required file missing: $f"; exit 2; fi
 done
-if [[ ! -x "$PULSAR_BIN" ]]; then echo "ERROR: Modern.bin n'est pas executable. Extrais Pulsar Linux et conserve son droit d'execution."; exit 2; fi
-if [[ ! -f "$ROOT/Y51_SE2Online/Y51_SE2Online.xml" ]]; then echo "ERROR: descriptor Y51 local absent."; exit 2; fi
+if [[ ! -x "$PULSAR_BIN" ]]; then echo "ERROR: Modern.bin is not executable. Extract Pulsar for Linux and keep its execute permission."; exit 2; fi
+if [[ ! -f "$ROOT/Y51_SE2Online/Y51_SE2Online.xml" ]]; then echo "ERROR: local Y51 descriptor missing."; exit 2; fi
 
 # Wings exposes the primary Pterodactyl allocation as SERVER_PORT. Keep the
 # dedicated server's listen port in sync on every boot, including after a user
 # changes the allocation in the panel.
 if [[ -n "${SERVER_PORT:-}" ]]; then
   if [[ ! "$SERVER_PORT" =~ ^[0-9]{1,5}$ ]] || (( SERVER_PORT < 1 || SERVER_PORT > 65534 )); then
-    echo "ERROR: SERVER_PORT doit être un port entre 1 et 65534 pour garder le port de requête suivant disponible. Valeur reçue: '$SERVER_PORT'."
+    echo "ERROR: SERVER_PORT must be between 1 and 65534 so the next port stays free for queries. Got: '$SERVER_PORT'."
     exit 2
   fi
   CONFIG_TMP="$(mktemp)"
@@ -375,19 +476,19 @@ if [[ -n "${SERVER_PORT:-}" ]]; then
     END { if (found != 1) exit 42 }
   ' "$CONFIG" > "$CONFIG_TMP"; then
     rm -f "$CONFIG_TMP"
-    echo "ERROR: impossible de trouver exactement Network.ListenPort dans $CONFIG; configuration non modifiée."
+    echo "ERROR: could not find exactly one Network.ListenPort in $CONFIG; configuration left unchanged."
     exit 2
   fi
   cat "$CONFIG_TMP" > "$CONFIG"
   rm -f "$CONFIG_TMP"
-  echo "Network.ListenPort synchronisé avec l'allocation Pterodactyl : $SERVER_PORT (port de requête attendu : $((SERVER_PORT + 1)))."
+  echo "Network.ListenPort synced with the panel allocation: $SERVER_PORT (expected query port: $((SERVER_PORT + 1)))."
 fi
 
 # Apply the Pterodactyl Startup choices to the dedicated config. Session mode
 # is stored in the world's GameModeObjectBuilder; StartContent is only a seed
 # for creating a new world and remains empty by default to preserve old saves.
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 manque dans l'image pour appliquer les variables de jeu."
+  echo "ERROR: python3 is missing from the image; cannot apply game variables."
   exit 2
 fi
 SE2_GAME_MODE="${SE2_GAME_MODE:-Survival}"
@@ -407,32 +508,32 @@ import json, os, re, sys, tempfile
 path, mode, server_name, admin_ids_raw, start_content, vanilla_ships, block_progression, worker_threads_raw, catch_up_raw = sys.argv[1:]
 server_password = os.environ.get("SE2_SERVER_PASSWORD", "")
 if mode not in ("Survival", "Creative"):
-    raise SystemExit("ERROR: SE2_GAME_MODE doit être Survival ou Creative.")
+    raise SystemExit("ERROR: SE2_GAME_MODE must be Survival or Creative.")
 if len(server_name) > 100 or any(ord(ch) < 32 or ord(ch) == 127 for ch in server_name):
-    raise SystemExit("ERROR: SE2_SERVER_NAME doit contenir au plus 100 caractères sans saut de ligne; vide pour garder Network.SessionName dans server.json.")
+    raise SystemExit("ERROR: SE2_SERVER_NAME must be at most 100 characters without line breaks; leave empty to keep Network.SessionName from server.json.")
 if len(server_password) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in server_password):
-    raise SystemExit("ERROR: SE2_SERVER_PASSWORD doit contenir au plus 64 caractères sans caractère de contrôle.")
+    raise SystemExit("ERROR: SE2_SERVER_PASSWORD must be at most 64 characters without control characters.")
 admin_ids = [item for item in re.split(r"[,;\s]+", admin_ids_raw.strip()) if item]
 if any(not re.fullmatch(r"7656119\d{10}", item) for item in admin_ids):
-    raise SystemExit("ERROR: SE2_ADMIN_STEAM_IDS doit contenir des SteamID64 de 17 chiffres commençant par 7656119, séparés par des virgules.")
+    raise SystemExit("ERROR: SE2_ADMIN_STEAM_IDS must contain comma-separated 17-digit SteamID64 values starting with 7656119.")
 admin_ids = list(dict.fromkeys(admin_ids))
 if vanilla_ships.lower() not in ("0", "1", "false", "true", "off", "on"):
-    raise SystemExit("ERROR: SE2_VANILLA_RESPAWN_SHIPS doit être 0/1 ou true/false.")
+    raise SystemExit("ERROR: SE2_VANILLA_RESPAWN_SHIPS must be 0/1 or true/false.")
 if block_progression.lower() not in ("0", "1", "false", "true", "off", "on"):
-    raise SystemExit("ERROR: SE2_BLOCK_PROGRESSION doit être 0/1 ou true/false.")
+    raise SystemExit("ERROR: SE2_BLOCK_PROGRESSION must be 0/1 or true/false.")
 try:
     worker_threads = int(worker_threads_raw)
     catch_up_ms = int(catch_up_raw)
 except ValueError:
-    raise SystemExit("ERROR: SE2_WORKER_THREADS et SE2_CATCH_UP_MS doivent être des nombres entiers.")
+    raise SystemExit("ERROR: SE2_WORKER_THREADS and SE2_CATCH_UP_MS must be integers.")
 if not 0 <= worker_threads <= 256:
-    raise SystemExit("ERROR: SE2_WORKER_THREADS doit être entre 0 (automatique) et 256.")
+    raise SystemExit("ERROR: SE2_WORKER_THREADS must be between 0 (automatic) and 256.")
 if not 0 <= catch_up_ms <= 10000:
-    raise SystemExit("ERROR: SE2_CATCH_UP_MS doit être entre 0 et 10000; 0 désactive le rattrapage au-delà du seuil natif de Keen.")
+    raise SystemExit("ERROR: SE2_CATCH_UP_MS must be between 0 and 10000; 0 disables catch-up beyond Keen's native threshold.")
 with open(path, "r", encoding="utf-8") as f:
     cfg = json.load(f)
 if start_content and cfg.get("SaveId", "").strip():
-    raise SystemExit("ERROR: SE2_START_CONTENT ne peut pas être utilisé avec SaveId; vide SaveId pour démarrer un scénario neuf.")
+    raise SystemExit("ERROR: SE2_START_CONTENT cannot be combined with SaveId; clear SaveId to start a new scenario.")
 cfg["StartContent"] = start_content
 # Admins belong in the permission system's Admin group, not in the stronger
 # OwnerSteamIds bypass list. Keep that list empty when migrating old egg values.
@@ -477,23 +578,23 @@ try:
 except FileNotFoundError:
     player_file = {"Version": 1, "Players": {}, "MirroredAdmins": []}
 if not isinstance(player_file, dict):
-    raise SystemExit("ERROR: Permissions/players.json doit contenir un objet JSON.")
+    raise SystemExit("ERROR: Permissions/players.json must contain a JSON object.")
 player_file.setdefault("Version", 1)
 player_file.setdefault("Players", {})
 player_file.setdefault("MirroredAdmins", [])
 if not isinstance(player_file["Players"], dict) or not isinstance(player_file["MirroredAdmins"], list):
-    raise SystemExit("ERROR: Permissions/players.json doit contenir Players (objet) et MirroredAdmins (liste).")
+    raise SystemExit("ERROR: Permissions/players.json must contain Players (object) and MirroredAdmins (list).")
 try:
     with open(managed_path, "r", encoding="utf-8") as f:
         previous_managed = json.load(f)
 except FileNotFoundError:
     previous_managed = {}
 if not isinstance(previous_managed, dict):
-    raise SystemExit("ERROR: le suivi des admins Pterodactyl est invalide; sauvegarde-le puis supprime Permissions/.pterodactyl-admin-steam-ids.json.")
+    raise SystemExit("ERROR: the panel admin tracking file is invalid; back it up, then delete Permissions/.pterodactyl-admin-steam-ids.json.")
 managed_players = previous_managed.get("Players", {})
 managed_access = previous_managed.get("AccessAdmins", {})
 if not isinstance(managed_players, dict) or not isinstance(managed_access, dict):
-    raise SystemExit("ERROR: le suivi des admins Pterodactyl est invalide; sauvegarde-le puis supprime Permissions/.pterodactyl-admin-steam-ids.json.")
+    raise SystemExit("ERROR: the panel admin tracking file is invalid; back it up, then delete Permissions/.pterodactyl-admin-steam-ids.json.")
 current = set(admin_ids)
 try:
     with open(access_path, "r", encoding="utf-8") as f:
@@ -501,7 +602,7 @@ try:
 except FileNotFoundError:
     access_file = {"Version": 1, "Admins": [], "Bans": [], "Whitelist": []}
 if not isinstance(access_file, dict) or not isinstance(access_file.get("Admins", []), list):
-    raise SystemExit("ERROR: access.json doit contenir Admins sous forme de liste.")
+    raise SystemExit("ERROR: access.json must contain Admins as a list.")
 access_file.setdefault("Admins", [])
 for steam_id, record in managed_players.items():
     if steam_id not in current:
@@ -561,26 +662,26 @@ def atomic_json(target, data):
 atomic_json(players_path, player_file)
 atomic_json(access_path, access_file)
 atomic_json(managed_path, {"Version": 1, "Players": next_managed_players, "AccessAdmins": next_managed_access})
-print(f"Mode global SE2 : {mode}.")
-print(f"Nom du serveur : {network['SessionName']} ({'variable Pterodactyl' if server_name.strip() else 'server.json'}).")
-print(f"Mot de passe de connexion : {'configuré' if server_password else 'aucun'}.")
-print(f"Admins configurés dans Permissions/players.json (groupe Admin) : {len(admin_ids)}.")
-print(f"Threads de travail du jeu : {'automatique' if worker_threads == 0 else worker_threads}.")
-print(f"Rattrapage des ticks : {catch_up_ms} ms.")
+print(f"SE2 global mode: {mode}.")
+print(f"Server name: {network['SessionName']} ({'panel variable' if server_name.strip() else 'server.json'}).")
+print(f"Join password: {'set' if server_password else 'none'}.")
+print(f"Admins configured in Permissions/players.json (Admin group): {len(admin_ids)}.")
+print(f"Game worker threads: {'automatic' if worker_threads == 0 else worker_threads}.")
+print(f"Tick catch-up: {catch_up_ms} ms.")
 if start_content:
-    print(f"Scénario de départ pour un nouveau monde : {start_content}.")
+    print(f"Start scenario for a new world: {start_content}.")
 else:
-    print("Aucun scénario forcé; reprise du monde défini par SaveId/WorldName s'il existe.")
-print(f"Vaisseaux de respawn vanilla : {'activés' if network['VanillaRespawnShips'] else 'désactivés'}.")
-print(f"Progression des blocs SE2 Online : {'activée (blocs à débloquer)' if network['Progression'] else 'désactivée (tous les blocs accessibles)'}.")
+    print("No forced scenario; resuming the world from SaveId/WorldName if it exists.")
+print(f"Vanilla respawn ships: {'enabled' if network['VanillaRespawnShips'] else 'disabled'}.")
+print(f"SE2 Online block progression: {'enabled (blocks must be unlocked)' if network['Progression'] else 'disabled (all blocks available)'}.")
 PY
 
-if ! command -v Xvfb >/dev/null 2>&1; then echo "ERROR: Xvfb manque dans l’image Linux."; exit 2; fi
+if ! command -v Xvfb >/dev/null 2>&1; then echo "ERROR: Xvfb is missing from the Linux image."; exit 2; fi
 Xvfb :99 -screen 0 1024x768x24 -nolisten tcp -ac >/dev/null 2>&1 &
 XVFB_PID=$!
-trap 'kill "$XVFB_PID" 2>/dev/null || true; steamcmd_sync_home' EXIT
+trap 'kill "$XVFB_PID" 2>/dev/null || true; steam_script_cleanup; steamcmd_sync_home' EXIT
 sleep 1
-if ! kill -0 "$XVFB_PID" 2>/dev/null; then echo "ERROR: le serveur X virtuel Pulsar n’a pas démarré."; exit 2; fi
+if ! kill -0 "$XVFB_PID" 2>/dev/null; then echo "ERROR: Pulsar's virtual X server did not start."; exit 2; fi
 export DISPLAY=:99
 export SDL_VIDEODRIVER=offscreen
 export SE2_CPU_RENDERING=1
@@ -603,10 +704,10 @@ elif grep -Eq '<CompilerTimeout>[[:space:]]*[0-9]+[[:space:]]*</CompilerTimeout>
 elif grep -q '<CoreConfig[[:space:]>]' "$PULSAR_CONFIG_XML"; then
   sed -i '/<CoreConfig[[:space:]>]/a\  <CompilerTimeout>300000</CompilerTimeout>' "$PULSAR_CONFIG_XML"
 else
-  echo "ERROR: format inattendu dans $PULSAR_CONFIG_XML; CompilerTimeout non configuré."
+  echo "ERROR: unexpected format in $PULSAR_CONFIG_XML; CompilerTimeout not set."
   exit 2
 fi
-echo "Délai de compilation Pulsar/LinuxCompat configuré à 300000 ms (5 minutes)."
+echo "Pulsar/LinuxCompat compile timeout set to 300000 ms (5 minutes)."
 
 # Seed only missing config files. Use root-relative plugin folder so uploads can be relocated.
 if [[ ! -f "$PULSAR_DIR/Modern/Sources/sources.xml" ]]; then
@@ -623,6 +724,52 @@ EOF
 fi
 cd "$PULSAR_DIR"
 echo "Experimental SE2Online native Linux headless; config=$CONFIG"
+
+# SE2 Online writes its server messages to dedicated-console.jsonl, not to the
+# console. Mirror them into the console so the panel sees the "ready" line
+# ("dedicated: configuration loaded from") and switches the server to Running.
+CONSOLE_JSONL="$(dirname "$CONFIG")/dedicated-console.jsonl"
+python3 -u - "$CONSOLE_JSONL" <<'PY' &
+import json, os, sys, time
+path = sys.argv[1]
+existed = os.path.exists(path)
+f = None; ino = None; buf = ""
+def open_log(from_end):
+    global f, ino, buf
+    if f: f.close()
+    f = open(path, "r", encoding="utf-8", errors="replace")
+    if from_end: f.seek(0, 2)
+    ino = os.fstat(f.fileno()).st_ino; buf = ""
+while True:
+    if f is None:
+        if os.path.exists(path):
+            open_log(existed)   # old file: only new lines; new file: from the start
+        else:
+            time.sleep(0.5); continue
+    line = f.readline()
+    if line:
+        buf += line
+        if not buf.endswith("\n"): continue
+        line, buf = buf, ""
+        try:
+            e = json.loads(line)
+            print(f"[{e.get('Level', '')}] {e.get('Message', '')}", flush=True)
+        except Exception:
+            print(line.rstrip(), flush=True)
+        continue
+    time.sleep(0.5)
+    try:
+        st = os.stat(path)
+        if st.st_ino != ino or st.st_size < f.tell():
+            open_log(False)     # file was replaced or truncated
+    except FileNotFoundError:
+        pass
+PY
+LOG_MIRROR_PID=$!
+trap 'kill "$LOG_MIRROR_PID" 2>/dev/null || true; kill "$XVFB_PID" 2>/dev/null || true; steam_script_cleanup; steamcmd_sync_home' EXIT
+
+STOP_MARKER="$ROOT/.stop-requested"
+rm -f -- "$STOP_MARKER"
 exec 3<&0
 "$PULSAR_BIN" -noUpdate -sources -noPrompt -noSplash -lazySteam -noDiscord -noStats -multiInstance -game2 "$GAME2_DIR" \
   -allowMultiple -localDedicatedServer -y51headless "-y51dedicated:$CONFIG" </dev/null 3<&- &
@@ -636,6 +783,7 @@ forward_panel_commands() {
     case "${command,,}" in
       stop|"stop now")
         printf 'stop now\n' > "$ROOT/dedicated-command.txt"
+        : > "$STOP_MARKER"
         echo "Pterodactyl stop forwarded to Y51; waiting for the final world save."
         ;;
       *)
@@ -648,9 +796,19 @@ forward_panel_commands <&3 &
 INPUT_PID=$!
 
 set +e
-wait "$PULSAR_PID"
+wait "$PULSAR_PID" 2>/dev/null
 EXIT_CODE=$?
 kill "$INPUT_PID" 2>/dev/null || true
 wait "$INPUT_PID" 2>/dev/null || true
+sleep 1   # let the last log lines reach the console
+kill "$LOG_MIRROR_PID" 2>/dev/null || true
+# Pulsar ends the game with SIGKILL after a normal shutdown (by design), which
+# shows up as exit code 137. After a panel stop that is a clean exit.
+if [[ "$EXIT_CODE" -eq 137 && -e "$STOP_MARKER" ]]; then
+  echo "Server stopped normally (Pulsar ends the game process with SIGKILL after saving)."
+  EXIT_CODE=0
+fi
+rm -f -- "$STOP_MARKER"
 exec 3<&-
 exit "$EXIT_CODE"
+}
