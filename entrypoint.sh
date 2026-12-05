@@ -6,18 +6,18 @@ export TZ="${TZ:-UTC}"
 RUNNER_PATH=/home/container/run-se2online-pulsar.sh
 RUNNER_TMP="$(mktemp /home/container/.run-se2online-pulsar.XXXXXX)"
 if curl -fsSL --connect-timeout 3 --max-time 8 \
-    https://raw.githubusercontent.com/EspGCreunix/se2online-pterodactyl/main/run-se2online-pulsar.sh \
+    https://raw.githubusercontent.com/meigrafd/Space-Engineers-2-Pterodactyl-Egg/main/run-se2online-pulsar.sh \
     -o "$RUNNER_TMP"; then
   if [[ ! -f "$RUNNER_PATH" ]] || ! cmp -s "$RUNNER_TMP" "$RUNNER_PATH"; then
     chmod 0755 "$RUNNER_TMP"
     mv -f -- "$RUNNER_TMP" "$RUNNER_PATH"
-    echo "Lanceur SE2 Online actualisé depuis GitHub."
+    echo "SE2 Online start script updated from GitHub."
   else
     rm -f -- "$RUNNER_TMP"
   fi
 else
   rm -f -- "$RUNNER_TMP"
-  echo "WARNING: GitHub est inaccessible; utilisation du lanceur SE2 Online déjà installé."
+  echo "WARNING: GitHub is unreachable; using the installed SE2 Online start script."
 fi
 if [[ -r /sys/fs/cgroup/cpuset.cpus.effective ]]; then
   EFFECTIVE_CPUSET="$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || true)"

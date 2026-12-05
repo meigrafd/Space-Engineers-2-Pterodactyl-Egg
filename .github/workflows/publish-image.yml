@@ -31,7 +31,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/espgcreunix/se2online-pulsar:latest
+          tags: ghcr.io/meigrafd/se2online-pulsar:latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.description=Runtime image for the SE2 Online Pterodactyl egg

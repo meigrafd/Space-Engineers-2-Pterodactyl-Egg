@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 ROOT="${SERVER_DIR:-/mnt/server}"
-REPO_URL="https://github.com/EspGCreunix/se2online-pterodactyl/archive/refs/heads/main.tar.gz"
+REPO_URL="https://github.com/meigrafd/Space-Engineers-2-Pterodactyl-Egg/archive/refs/heads/main.tar.gz"
 PULSAR_URL="https://github.com/SpaceGT/Pulsar/releases/download/v2.4.3/pulsar-v2.4.3-linux-x64.tar.gz"
 PULSAR_SHA256="83c703d606f381a28fe6d740088ad3e368cff438db8d7e48d56142fcd02c61cf"
 TMP="$(mktemp -d)"
@@ -16,7 +16,7 @@ mkdir -p "$ROOT"
 echo "Downloading the public SE2 Online Pterodactyl package..."
 curl -fL --retry 3 "$REPO_URL" -o "$TMP/project.tar.gz"
 tar -xzf "$TMP/project.tar.gz" -C "$TMP"
-PROJECT="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d -name 'se2online-pterodactyl-*' -print -quit)"
+PROJECT="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d -name 'Space-Engineers-2-Pterodactyl-Egg-*' -print -quit)"
 [[ -n "$PROJECT" ]] || { echo "Could not unpack project sources"; exit 1; }
 
 if [[ ! -e "$ROOT/Y51_SE2Online" ]]; then
