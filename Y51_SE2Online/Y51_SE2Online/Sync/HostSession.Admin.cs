@@ -269,6 +269,12 @@ public sealed partial class HostSession
 			{
 				long at = _clock();
 				if (_playerInfoAsked.TryGetValue(actorId, out long last) && at - last < 500) return "Player info is still on its way; ask again in a moment.";
+				if (_playerInfoAsked.Count > 256)
+				{
+					var expired = new List<ulong>();
+					foreach (var kv in _playerInfoAsked) if (at - kv.Value >= 500) expired.Add(kv.Key);
+					foreach (ulong key in expired) _playerInfoAsked.Remove(key);
+				}
 				_playerInfoAsked[actorId] = at;
 			}
 		if (r.Action is AdminAction.Creative or AdminAction.Invulnerable or AdminAction.SpawnPrefab or AdminAction.SpawnItem or AdminAction.CreateSafeZone or AdminAction.DeleteSafeZone
@@ -500,7 +506,7 @@ public sealed partial class HostSession
 
 	public AdminQuery LocalAdminQuery { get; set; }
 
-	// ponytail: every client gets every ping, O(players^2) bytes; refreshed only on a real move, and every 5 s per 64 players
+	// ponytail: every client gets every ping, O(players^2) bytes; refreshed every 5 s per 64 players
 	// so the total stays linear in players. Send pings only to clients with the player list open if that gets too stale.
 	private AccessPlayer[] SteadyPings(AccessPlayer[] players, long now)
 	{
@@ -512,7 +518,7 @@ public sealed partial class HostSession
 			var p = players[i];
 			if (i >= shown.Length || shown[i].SteamId != p.SteamId || shown[i].Name != p.Name || shown[i].PingMs < 0 || p.PingMs < 0 || !p.Connected) continue;
 			int was = shown[i].PingMs;
-			if (!refresh || Math.Abs(p.PingMs - was) <= Math.Max(20, was / 5)) players[i] = p with { PingMs = was };
+			if (!refresh) players[i] = p with { PingMs = was };
 		}
 		_shownPings = players;
 		return players;

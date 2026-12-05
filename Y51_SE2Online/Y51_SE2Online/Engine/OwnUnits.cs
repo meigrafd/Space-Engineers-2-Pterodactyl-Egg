@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -29,7 +31,17 @@ internal static class OwnArchive
 	/// <summary>A value and the type it is declared as (the slot it fills), which picks how it is written.</summary>
 	public readonly record struct Leaf(Type Declared, object? Value);
 
-	private static string Chunk(int i) => i == 0 ? "[Main]" : i.ToString();
+	private static readonly string[] ChunkNames = BuildChunkNames();
+
+	private static string[] BuildChunkNames()
+	{
+		var names = new string[256];
+		names[0] = "[Main]";
+		for (int i = 1; i < names.Length; i++) names[i] = i.ToString();
+		return names;
+	}
+
+	private static string Chunk(int i) => (uint)i < (uint)ChunkNames.Length ? ChunkNames[i] : i.ToString();
 
 	private static readonly ConcurrentDictionary<Type, Func<object?, object>> Boxers = new();
 
@@ -41,14 +53,60 @@ internal static class OwnArchive
 
 	private static object BoxAs<T>(object? value) => new StoryFieldValue<T> { Value = value is T typed ? typed : default! };
 
+	[ThreadStatic] private static MemoryStream _archiveStream;
+	private const int MaxPooledStreamCapacity = 256 * 1024;
+
+	private static MemoryStream BorrowArchiveStream()
+	{
+		var ms = _archiveStream;
+		if (ms != null) { _archiveStream = null; ms.SetLength(0); return ms; }
+		return new MemoryStream(1024);
+	}
+
+	private static void ReturnArchiveStream(MemoryStream ms)
+	{
+		if (_archiveStream == null && ms.Capacity <= MaxPooledStreamCapacity)
+		{
+			ms.SetLength(0);
+			_archiveStream = ms;
+		}
+		else ms.Dispose();
+	}
+
+	private static void WriteInto(MemoryStream stream, List<Leaf> leaves, ServiceLocatorContext.Builder services)
+	{
+		using var context = new SerializationContext(stream, "SE2 Online values", services) { LeaveStreamOpen = true };
+		using var writer = new BinaryArchiveWriter(context);
+		for (int i = 0; i < leaves.Count; i++) writer.AddChunk<object>(Chunk(i), Box(leaves[i]));
+	}
+
 	public static byte[] Write(List<Leaf> leaves, ServiceLocatorContext.Builder services)
 	{
 		if (leaves.Count == 0) return Array.Empty<byte>();
-		using var stream = new MemoryStream();
-		using var context = new SerializationContext(stream, "SE2 Online values", services);
-		using (var writer = new BinaryArchiveWriter(context))
-			for (int i = 0; i < leaves.Count; i++) writer.AddChunk<object>(Chunk(i), Box(leaves[i]));
-		return stream.ToArray();
+		var stream = BorrowArchiveStream();
+		try
+		{
+			WriteInto(stream, leaves, services);
+			return stream.ToArray();
+		}
+		finally { ReturnArchiveStream(stream); }
+	}
+
+	internal static void WriteLengthPrefixed(BinaryWriter w, List<Leaf> leaves, ServiceLocatorContext.Builder services)
+	{
+		if (leaves.Count == 0) { w.Write(0); return; }
+		var stream = BorrowArchiveStream();
+		try
+		{
+			WriteInto(stream, leaves, services);
+			int len = checked((int)stream.Length);
+			w.Write(len);
+			if (stream.TryGetBuffer(out ArraySegment<byte> seg))
+				w.Write(seg.Array!, seg.Offset, len);
+			else
+				w.Write(stream.ToArray());
+		}
+		finally { ReturnArchiveStream(stream); }
 	}
 
 	/// <summary>Every value of an archive; one that cannot be read here (it names an object this side does not have) is a
@@ -121,17 +179,23 @@ internal static class OwnArchive
 	// what a length claims before its read fails (caught, garbage afterwards; the game's own netcode had the same). A
 	// bound needs a hook in the game's collection serializers, which are precompiled and inline their length reads.
 
+	// Brotli-packed type tables of large SequenceArchives routinely exceed 16:1 (observed 17.7:1 on 742 KiB tables of
+	// repeated VRage/Game2 type names). Keep a bounded inflation ratio while still enforcing ArchiveCap and unpacked chunks.
+	private const long MaxTableRatio = 64;
+
+	[ThreadStatic] private static List<KeyValuePair<string, ChunkArchiveEntry>> _chunkList;
+
 	private static void CheckSizes(ArraySegment<byte> bytes, SerializationContext context)
 	{
-		using var probe = new MemoryStream(bytes.Array!, bytes.Offset, bytes.Count, writable: false);
-		var header = BinaryArchiveParser.TryReadHeader(probe, out var validation) ?? throw new InvalidDataException("values: " + validation);
-		long limit = Math.Min(ArchiveCap(_fromServer && !_budgeted), bytes.Count * 16L + 4096), total = 0;
-		// Tables may be packed (the game's writer packs its type table) but inflate at most 16:1; chunks are written unpacked.
+		context.Stream.Position = 0;
+		var header = BinaryArchiveParser.TryReadHeader(context.Stream, out var validation) ?? throw new InvalidDataException("values: " + validation);
+		long limit = Math.Min(ArchiveCap(_fromServer && !_budgeted), bytes.Count * MaxTableRatio + 4096), total = 0;
+		// Tables may be packed (the game's writer packs its type table) but inflate at most MaxTableRatio:1; chunks are written unpacked.
 		void Entry(long offset, long size, long inflated, CompressionType compression, bool chunk)
 		{
 			if (offset < 0 || size < 0 || offset + size > bytes.Count) throw new InvalidDataException($"values: an entry at {offset} of {size} bytes in {bytes.Count}");
 			if (chunk && compression != CompressionType.None && inflated != 0) throw new InvalidDataException("values: a packed chunk");
-			long most = compression == CompressionType.None ? size : Math.Min(limit, size * 16 + 4096);
+			long most = compression == CompressionType.None ? size : Math.Min(limit, size * MaxTableRatio + 4096);
 			if (inflated < 0 || inflated > most) throw new InvalidDataException($"values: an entry claims {inflated} bytes from {size}");
 			if ((total += inflated) > limit) throw new InvalidDataException("values: the archive claims more than " + limit + " bytes");
 		}
@@ -145,15 +209,29 @@ internal static class OwnArchive
 		CheckTypeTable(bytes, header);
 		if (!header.HasChunkTable) return;
 		context.Stream.Position = 0;
-		var chunks = new List<KeyValuePair<string, ChunkArchiveEntry>>(header.ChunkCount);
-		new BinaryArchiveParser(context).ReadChunkTable(in header, chunks);
-		long before = total;
-		foreach (var (_, chunk) in chunks) Entry(chunk.Offset, chunk.EntrySize, chunk.UncompressedSize, chunk.CompressionType, true);
-		Spend(total - before);
+		var chunks = _chunkList;
+		if (chunks != null) { _chunkList = null; chunks.Clear(); }
+		else chunks = new List<KeyValuePair<string, ChunkArchiveEntry>>(header.ChunkCount);
+		try
+		{
+			if (chunks.Capacity < header.ChunkCount) chunks.Capacity = header.ChunkCount;
+			new BinaryArchiveParser(context).ReadChunkTable(in header, chunks);
+			long before = total;
+			foreach (var (_, chunk) in chunks) Entry(chunk.Offset, chunk.EntrySize, chunk.UncompressedSize, chunk.CompressionType, true);
+			Spend(total - before);
+		}
+		finally
+		{
+			chunks.Clear();
+			if (_chunkList == null && chunks.Capacity <= 4096) _chunkList = chunks;
+		}
 	}
 
 	// Deepest chain of type names and schemas the game's resolver may recurse through (it recurses once per link).
 	private const int MaxTypeDepth = 48;
+
+	[ThreadStatic] private static List<int> _typeEdges;
+	[ThreadStatic] private static Stack<(int Node, int EdgeIndex)> _typePath;
 
 	/// <summary>
 	/// The game resolves an archive's type table recursively and remembers an entry only once resolved: an entry naming
@@ -165,11 +243,15 @@ internal static class OwnArchive
 	{
 		var entry = header.TypeTable;
 		if (entry.UncompressedSize == 0) return;
-		byte[] table;
-		if (entry.CompressionType == CompressionType.None) table = bytes.AsSpan((int)entry.Offset, (int)entry.UncompressedSize).ToArray();
-		else
+		int size = (int)entry.UncompressedSize;
+		if (entry.CompressionType == CompressionType.None)
 		{
-			table = new byte[entry.UncompressedSize];
+			CheckTypeTable(bytes.AsSpan((int)entry.Offset, size), header.Version);
+			return;
+		}
+		byte[] rented = ArrayPool<byte>.Shared.Rent(size);
+		try
+		{
 			using var packed = new MemoryStream(bytes.Array!, bytes.Offset + (int)entry.Offset, (int)entry.EntrySize, writable: false);
 			using Stream unpack = entry.CompressionType switch
 			{
@@ -177,9 +259,10 @@ internal static class OwnArchive
 				CompressionType.ZLib => new ZLibStream(packed, CompressionMode.Decompress),
 				_ => throw new InvalidDataException("values: a type table compressed as " + entry.CompressionType),
 			};
-			unpack.ReadExactly(table);
+			unpack.ReadExactly(rented.AsSpan(0, size));
+			CheckTypeTable(rented.AsSpan(0, size), header.Version);
 		}
-		CheckTypeTable(table, header.Version);
+		finally { ArrayPool<byte>.Shared.Return(rented); }
 	}
 
 	/// <summary>
@@ -195,92 +278,120 @@ internal static class OwnArchive
 		if (colon < 2 || OwnUnits.LoadedAssembly(name[1..colon]) == null) throw new InvalidDataException("values: a type name naming an assembly this game has not loaded");
 	}
 
-	internal static void CheckTypeTable(byte[] table, uint version)
+	internal static void CheckTypeTable(byte[] table, uint version) => CheckTypeTable(table.AsSpan(), version);
+
+	private static void AddNameEdge(List<int> edges, int index, int names)
+	{
+		if (index < 512) return;
+		if (index - 512 >= names) throw new InvalidDataException("values: a type name refers past the table");
+		edges.Add(index - 512);
+	}
+
+	private static void AddSchemaEdge(List<int> edges, int index, int names, int schemas)
+	{
+		if (index < 512) return;
+		if (index - 512 >= schemas) throw new InvalidDataException("values: a type schema refers past the table");
+		edges.Add(names + index - 512);
+	}
+
+	internal static void CheckTypeTable(ReadOnlySpan<byte> table, uint version)
 	{
 		if (table.Length < 8) throw new InvalidDataException("values: a short type table");
-		int names = BitConverter.ToInt32(table, 0), schemas = BitConverter.ToInt32(table, 4);
+		int names = BinaryPrimitives.ReadInt32LittleEndian(table);
+		int schemas = BinaryPrimitives.ReadInt32LittleEndian(table.Slice(4));
 		if (names < 0 || schemas < 0 || (long)names + schemas > table.Length) throw new InvalidDataException($"values: a type table claims {names} names and {schemas} schemas in {table.Length} bytes");
-		var links = new List<int>[names + schemas];
-		var reader = new Keen.VRage.Library.Serialization.Binary.TypeModel.TypeModelReader(new VRageBinaryReader(table), version);
+		int totalNodes = names + schemas;
+		if (totalNodes == 0) return;
+
+		var edges = _typeEdges ??= new List<int>(64);
+		var path = _typePath ??= new Stack<(int Node, int EdgeIndex)>(32);
+		edges.Clear();
+		path.Clear();
+
+		int[] edgeStart = ArrayPool<int>.Shared.Rent(totalNodes + 1);
+		int[] depth = ArrayPool<int>.Shared.Rent(totalNodes);
 		try
 		{
-			// Node i < names is name i; names + j is schema j. A predefined index (below 512) is a leaf.
-			void Name(List<int> to, int index)
+			var reader = new Keen.VRage.Library.Serialization.Binary.TypeModel.TypeModelReader(new VRageBinaryReader(table), version);
+			try
 			{
-				if (index < 512) return;
-				if (index - 512 >= names) throw new InvalidDataException("values: a type name refers past the table");
-				to.Add(index - 512);
-			}
-			void Schema(List<int> to, int index)
-			{
-				if (index < 512) return;
-				if (index - 512 >= schemas) throw new InvalidDataException("values: a type schema refers past the table");
-				to.Add(names + index - 512);
-			}
-			for (int i = 0; i < names; i++)
-			{
-				var to = links[i] = new List<int>(2);
-				switch (reader.GetNameKind(i))
+				// Node i < names is name i; names + j is schema j. A predefined index (below 512) is a leaf.
+				for (int i = 0; i < names; i++)
 				{
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Name: CheckName(reader.ReadSimpleTypeName(i).Name); break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Array: Name(to, reader.ReadArrayType(i).ElementType); break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Generic:
-					var generic = reader.ReadConstructedGenericType(i);
-					Name(to, generic.GenericTypeDefinition);
-					foreach (var parameter in generic.GenericTypeParameters) Name(to, parameter);
-					break;
+					edgeStart[i] = edges.Count;
+					switch (reader.GetNameKind(i))
+					{
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Name: CheckName(reader.ReadSimpleTypeName(i).Name); break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Array: AddNameEdge(edges, reader.ReadArrayType(i).ElementType, names); break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.NameEntryKind.Generic:
+						var generic = reader.ReadConstructedGenericType(i);
+						AddNameEdge(edges, generic.GenericTypeDefinition, names);
+						foreach (var parameter in generic.GenericTypeParameters) AddNameEdge(edges, parameter, names);
+						break;
+					}
 				}
-			}
-			for (int j = 0; j < schemas; j++)
-			{
-				var to = links[names + j] = new List<int>(3);
-				switch (reader.GetSchemaKind(j))
+				for (int j = 0; j < schemas; j++)
 				{
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Atomic:
-					var atomic = reader.ReadAtomic(j);
-					Name(to, atomic.Name);
-					if (!atomic.NameOrProxyType.IsNull) Schema(to, atomic.NameOrProxyType);
-					break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.CompositeDefinition: Name(to, reader.ReadCompositeName(j)); break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Dictionary:
-					var dictionary = reader.ReadDictionary(j);
-					Name(to, dictionary.Name); Schema(to, dictionary.KeySchema); Schema(to, dictionary.ValueSchema);
-					break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.List:
-					var list = reader.ReadList(j);
-					Name(to, list.Name); Schema(to, list.ElementSchema);
-					break;
-				case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Set:
-					var set = reader.ReadSet(j);
-					Name(to, set.Name); Schema(to, set.ElementSchema);
-					break;
+					edgeStart[names + j] = edges.Count;
+					switch (reader.GetSchemaKind(j))
+					{
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Atomic:
+						var atomic = reader.ReadAtomic(j);
+						AddNameEdge(edges, atomic.Name, names);
+						if (!atomic.NameOrProxyType.IsNull) AddSchemaEdge(edges, atomic.NameOrProxyType, names, schemas);
+						break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.CompositeDefinition: AddNameEdge(edges, reader.ReadCompositeName(j), names); break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Dictionary:
+						var dictionary = reader.ReadDictionary(j);
+						AddNameEdge(edges, dictionary.Name, names); AddSchemaEdge(edges, dictionary.KeySchema, names, schemas); AddSchemaEdge(edges, dictionary.ValueSchema, names, schemas);
+						break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.List:
+						var list = reader.ReadList(j);
+						AddNameEdge(edges, list.Name, names); AddSchemaEdge(edges, list.ElementSchema, names, schemas);
+						break;
+					case Keen.VRage.Library.Serialization.Binary.TypeModel.SchemaEntryKind.Set:
+						var set = reader.ReadSet(j);
+						AddNameEdge(edges, set.Name, names); AddSchemaEdge(edges, set.ElementSchema, names, schemas);
+						break;
+					}
+				}
+				edgeStart[totalNodes] = edges.Count;
+			}
+			finally { reader.Dispose(); }
+
+			// Depth of every node without recursing here either: 0 unknown, -1 on the path (a cycle), else 1 + deepest link.
+			Array.Clear(depth, 0, totalNodes);
+			for (int start = 0; start < totalNodes; start++)
+			{
+				if (depth[start] != 0) continue;
+				depth[start] = -1;
+				path.Push((start, edgeStart[start]));
+				while (path.Count > 0)
+				{
+					var (node, edgeIdx) = path.Pop();
+					int edgeEnd = edgeStart[node + 1];
+					if (edgeIdx < edgeEnd)
+					{
+						path.Push((node, edgeIdx + 1));
+						int link = edges[edgeIdx];
+						if (depth[link] == -1) throw new InvalidDataException("values: the type table refers to itself");
+						if (depth[link] == 0) { depth[link] = -1; path.Push((link, edgeStart[link])); }
+						continue;
+					}
+					int deepest = 0;
+					for (int e = edgeStart[node]; e < edgeEnd; e++)
+						deepest = Math.Max(deepest, depth[edges[e]]);
+					if ((depth[node] = deepest + 1) > MaxTypeDepth) throw new InvalidDataException("values: the type table nests deeper than " + MaxTypeDepth);
 				}
 			}
 		}
-		finally { reader.Dispose(); }
-		// Depth of every node without recursing here either: 0 unknown, -1 on the path (a cycle), else 1 + deepest link.
-		var depth = new int[links.Length];
-		var path = new Stack<(int Node, int Next)>();
-		for (int start = 0; start < links.Length; start++)
+		finally
 		{
-			if (depth[start] != 0) continue;
-			depth[start] = -1;
-			path.Push((start, 0));
-			while (path.Count > 0)
-			{
-				var (node, next) = path.Pop();
-				if (next < links[node].Count)
-				{
-					path.Push((node, next + 1));
-					int link = links[node][next];
-					if (depth[link] == -1) throw new InvalidDataException("values: the type table refers to itself");
-					if (depth[link] == 0) { depth[link] = -1; path.Push((link, 0)); }
-					continue;
-				}
-				int deepest = 0;
-				foreach (int link in links[node]) deepest = Math.Max(deepest, depth[link]);
-				if ((depth[node] = deepest + 1) > MaxTypeDepth) throw new InvalidDataException("values: the type table nests deeper than " + MaxTypeDepth);
-			}
+			ArrayPool<int>.Shared.Return(edgeStart);
+			ArrayPool<int>.Shared.Return(depth);
+			edges.Clear();
+			path.Clear();
+			if (edges.Capacity > 65536) edges.TrimExcess();
 		}
 	}
 
@@ -312,24 +423,64 @@ internal static class OwnArchive
 /// <summary>SE2 Online's units of the engine wire: signals, stories and object batches, with their values in an <see cref="OwnArchive"/>.</summary>
 internal static class OwnUnits
 {
+	[ThreadStatic] private static List<OwnArchive.Leaf> _leaves;
+	[ThreadStatic] private static MemoryStream _unitStream;
+	private const int MaxPooledLeaves = 4096, MaxPooledUnitStream = 256 * 1024;
+
+	private static List<OwnArchive.Leaf> BorrowLeaves()
+	{
+		var list = _leaves;
+		if (list != null) { _leaves = null; list.Clear(); return list; }
+		return new List<OwnArchive.Leaf>(32);
+	}
+
+	private static void ReturnLeaves(List<OwnArchive.Leaf> list)
+	{
+		list.Clear();
+		if (_leaves == null && list.Capacity <= MaxPooledLeaves) _leaves = list;
+	}
+
+	private static MemoryStream BorrowUnitStream()
+	{
+		var ms = _unitStream;
+		if (ms != null) { _unitStream = null; ms.SetLength(0); return ms; }
+		return new MemoryStream(1024);
+	}
+
+	private static void ReturnUnitStream(MemoryStream ms)
+	{
+		if (_unitStream == null && ms.Capacity <= MaxPooledUnitStream) { ms.SetLength(0); _unitStream = ms; }
+		else ms.Dispose();
+	}
+
 	// --- signals: [u16 n]{[string name][u8 argc]{[u8 kind] kind data}} [archive] ---
 
 	public static byte[] WriteSignals(IReadOnlyList<OwnSignal> signals, OwnIds ids, ServiceLocatorContext.Builder services)
 	{
-		var leaves = new List<OwnArchive.Leaf>();
-		using var ms = new MemoryStream();
-		using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+		if (signals.Count > ushort.MaxValue)
+			throw new ArgumentOutOfRangeException(nameof(signals), $"signal block has {signals.Count} signals (max {ushort.MaxValue})");
+		var leaves = BorrowLeaves();
+		var ms = BorrowUnitStream();
+		try
 		{
-			w.Write((ushort)signals.Count);
-			foreach (OwnSignal signal in signals)
+			using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
 			{
-				w.Write(signal.Name);
-				w.Write((byte)signal.Args.Length);
-				foreach (OwnArg arg in signal.Args) WriteArg(w, arg, ids, leaves);
+				w.Write((ushort)signals.Count);
+				foreach (OwnSignal signal in signals)
+				{
+					w.Write(signal.Name);
+					w.Write((byte)signal.Args.Length);
+					foreach (OwnArg arg in signal.Args) WriteArg(w, arg, ids, leaves);
+				}
+				WriteArchive(w, leaves, services);
 			}
-			WriteArchive(w, leaves, services);
+			return ms.ToArray();
 		}
-		return ms.ToArray();
+		finally
+		{
+			ReturnLeaves(leaves);
+			ReturnUnitStream(ms);
+		}
 	}
 
 	private static void WriteArg(BinaryWriter w, OwnArg arg, OwnIds ids, List<OwnArchive.Leaf> leaves)
@@ -340,6 +491,14 @@ internal static class OwnUnits
 		case ArgKind.Null:
 			break;
 		case ArgKind.Object:
+			// Keen's ProjectionSourceComponent.ProjectionDataProperty sends a bare EntityBundle rather than Detached<EntityBundle>,
+			// so embedded [Replicate] objects like ToolbarActionTile fail BinarySerializer pairing unless serialized in Detached context.
+			if (arg.Value is Keen.VRage.Core.Game.Systems.EntityBundle bundle)
+				w.Write(Leaf(leaves, typeof(Keen.VRage.Multiplayer.Utils.Detached<Keen.VRage.Core.Game.Systems.EntityBundle>),
+					new Keen.VRage.Multiplayer.Utils.Detached<Keen.VRage.Core.Game.Systems.EntityBundle>(bundle)));
+			else
+				w.Write(Leaf(leaves, typeof(object), arg.Value!));
+			break;
 		case ArgKind.Inline:
 		case ArgKind.Span:
 			w.Write(Leaf(leaves, typeof(object), arg.Value!));
@@ -375,14 +534,25 @@ internal static class OwnUnits
 			for (int a = 0; a < args.Length; a++) args[a] = ReadArg(r);
 			raw.Add((name, args));
 		}
-		var leaves = ReadArchive(r, services);
+		var leaves = ReadArchive(bytes, r, services);
 		var signals = new List<OwnSignal>(count);
 		foreach (var (name, args) in raw)
 		{
 			try
 			{
+				Type[] shape = OwnSignals.Shapes.Of(name);
 				var resolved = new OwnArg[args.Length];
-				for (int a = 0; a < args.Length; a++) resolved[a] = Resolve(args[a], ids, leaves);
+				for (int a = 0; a < args.Length; a++)
+				{
+					OwnArg item = Resolve(args[a], ids, leaves);
+					if (item.Kind == ArgKind.Object
+						&& item.Value is Keen.VRage.Multiplayer.Utils.Detached<Keen.VRage.Core.Game.Systems.EntityBundle> detached
+						&& (shape == null || a >= shape.Length || shape[a] != typeof(Keen.VRage.Multiplayer.Utils.Detached<Keen.VRage.Core.Game.Systems.EntityBundle>)))
+					{
+						item = detached.Value != null ? new OwnArg(ArgKind.Object, detached.Value) : new OwnArg(ArgKind.Null, null);
+					}
+					resolved[a] = item;
+				}
 				signals.Add(new OwnSignal(name, resolved));
 			}
 			catch (Exception ex) when (ex.CanHandle())
@@ -467,36 +637,52 @@ internal static class OwnUnits
 
 	public static byte[] WriteMove(OwnStoryMove move, ServiceLocatorContext.Builder services)
 	{
-		var leaves = new List<OwnArchive.Leaf>();
-		using var ms = new MemoryStream();
-		using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+		var leaves = BorrowLeaves();
+		var ms = BorrowUnitStream();
+		try
 		{
-			w.Write((byte)1);
-			w.Write(move.TypeName);
-			w.Write(move.State);
-			w.Write((ushort)move.Fields.Count);
-			foreach (var (index, declared, value) in move.Fields)
+			using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
 			{
-				w.Write((ushort)index);
-				w.Write(value != null);
-				if (value != null) w.Write(Leaf(leaves, declared, value));
+				w.Write((byte)1);
+				w.Write(move.TypeName);
+				w.Write(move.State);
+				w.Write((ushort)move.Fields.Count);
+				foreach (var (index, declared, value) in move.Fields)
+				{
+					w.Write((ushort)index);
+					w.Write(value != null);
+					if (value != null) w.Write(Leaf(leaves, declared, value));
+				}
+				WriteArchive(w, leaves, services);
 			}
-			WriteArchive(w, leaves, services);
+			return ms.ToArray();
 		}
-		return ms.ToArray();
+		finally
+		{
+			ReturnLeaves(leaves);
+			ReturnUnitStream(ms);
+		}
 	}
 
 	public static byte[] WriteCompletion(IStoryCompletion completion, ServiceLocatorContext.Builder services)
 	{
-		var leaves = new List<OwnArchive.Leaf>();
-		using var ms = new MemoryStream();
-		using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+		var leaves = BorrowLeaves();
+		var ms = BorrowUnitStream();
+		try
 		{
-			w.Write((byte)2);
-			w.Write(Leaf(leaves, typeof(object), completion));
-			WriteArchive(w, leaves, services);
+			using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+			{
+				w.Write((byte)2);
+				w.Write(Leaf(leaves, typeof(object), completion));
+				WriteArchive(w, leaves, services);
+			}
+			return ms.ToArray();
 		}
-		return ms.ToArray();
+		finally
+		{
+			ReturnLeaves(leaves);
+			ReturnUnitStream(ms);
+		}
 	}
 
 	/// <summary>A story unit: a move (with its id) or a completion; throws when it cannot be read here.</summary>
@@ -507,7 +693,7 @@ internal static class OwnUnits
 		if (kind == 2)
 		{
 			int leaf = r.ReadInt32();
-			var leaves = ReadArchive(r, services);
+			var leaves = ReadArchive(bytes, r, services);
 			return leaves.Get(leaf) as IStoryCompletion ?? throw new InvalidDataException("a story completion that is none");
 		}
 		if (kind != 1) throw new InvalidDataException("unknown story unit " + kind);
@@ -519,7 +705,7 @@ internal static class OwnUnits
 			int index = r.ReadUInt16();
 			fields[i] = (index, r.ReadBoolean() ? r.ReadInt32() : -1);
 		}
-		var values = ReadArchive(r, services);
+		var values = ReadArchive(bytes, r, services);
 		foreach (var (index, leaf) in fields)
 		{
 			// The game's reader leaves a skip-on-fail field naming a removed object as null and the story then dereferences it
@@ -656,17 +842,15 @@ internal static class OwnUnits
 	}
 
 	private static void WriteArchive(BinaryWriter w, List<OwnArchive.Leaf> leaves, ServiceLocatorContext.Builder services)
-	{
-		byte[] archive = OwnArchive.Write(leaves, services);
-		w.Write(archive.Length);
-		w.Write(archive);
-	}
+		=> OwnArchive.WriteLengthPrefixed(w, leaves, services);
 
-	private static OwnArchive.Leaves ReadArchive(BinaryReader r, ServiceLocatorContext.Builder services)
+	private static OwnArchive.Leaves ReadArchive(byte[] source, BinaryReader r, ServiceLocatorContext.Builder services)
 	{
 		int length = r.ReadInt32();
-		if (length < 0 || length > r.BaseStream.Length - r.BaseStream.Position) throw new InvalidDataException($"a unit claims {length} bytes of values");
-		return OwnArchive.Read(r.ReadBytes(length), services);
+		int pos = checked((int)r.BaseStream.Position);
+		if (length < 0 || length > source.Length - pos) throw new InvalidDataException($"a unit claims {length} bytes of values");
+		r.BaseStream.Position = pos + length;
+		return OwnArchive.Read(new ArraySegment<byte>(source, pos, length), services);
 	}
 
 	public static string TypeName(Type type) => type.AssemblyQualifiedName ?? type.FullName ?? type.Name;

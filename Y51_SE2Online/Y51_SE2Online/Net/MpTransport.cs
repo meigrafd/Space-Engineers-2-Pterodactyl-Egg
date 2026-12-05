@@ -9,6 +9,12 @@ namespace Y51_SE2Online.Net;
 
 public sealed class MpTransport : ITransport, IDisposable
 {
+	private readonly struct ControlOut(FrameKind kind, ReadOnlyMemory<byte> payload)
+	{
+		public readonly FrameKind Kind = kind;
+		public readonly ReadOnlyMemory<byte> Payload = payload;
+	}
+
 	private sealed class BulkOut
 	{
 		public uint TransferId;
@@ -48,6 +54,10 @@ public sealed class MpTransport : ITransport, IDisposable
 		public readonly AckTracker StateAcks = new();
 
 		public Reassembler Reassembler;
+
+		public readonly Queue<ControlOut> Control = new();
+
+		public long ControlQueuedBytes;
 
 		public readonly Queue<BulkOut> Bulk = new();
 
@@ -125,7 +135,23 @@ public sealed class MpTransport : ITransport, IDisposable
 
 	private readonly Dictionary<PeerId, PeerState> _byPeer = new();
 
+	private readonly ConcurrentDictionary<PeerId, PeerStats> _statsSnapshots = new();
+
 	private readonly ConcurrentQueue<OutRequest> _out = new();
+
+	private const int MaxOutboundQueue = 65536;
+
+	private const int MaxBulkQueuedMessages = 4096;
+
+	private const int MaxControlQueuedMessages = 8192;
+
+	private const long MaxControlQueuedBytes = 64L << 20;
+
+	private int _outCount;
+
+	private long _lastStatsMs = long.MinValue / 2;
+
+	private bool _statsDirty;
 
 	private readonly List<LinkEvent> _events = new();
 
@@ -201,13 +227,30 @@ public sealed class MpTransport : ITransport, IDisposable
 			payload = packed;
 		}
 		ulong token = (ulong)Interlocked.Increment(ref _nextToken);
+		if (Interlocked.Increment(ref _outCount) > MaxOutboundQueue)
+		{
+			Interlocked.Decrement(ref _outCount);
+			if (channel == Channel.State)
+			{
+				_log.WarnOnce("out-queue-full", $"outbound queue full ({MaxOutboundQueue} pending); dropping a state message for {peer}");
+				return 0;
+			}
+			// A lost reliable message leaves the peer out of step for good, so it reconnects instead.
+			_log.WarnOnce($"out-queue-full-{peer}", $"outbound queue full ({MaxOutboundQueue} pending); disconnecting {peer} instead of dropping a {channel} message");
+			Disconnect(peer, DisconnectCodes.PingTimeout, "send queue overflow");
+			return 0;
+		}
 		if (length > 0) Sent.Add(type, length);
 		_out.Enqueue(new OutRequest(peer, channel, payload, token));
 		Core.LatencyTrace.Mark(Core.LatencyTrace.Queued, payload.Span, (int)channel, peer.Value);
 		return token;
 	}
 
-	public void Disconnect(PeerId peer, int code, string reason) => _out.Enqueue(new OutRequest(peer, code, reason));
+	public void Disconnect(PeerId peer, int code, string reason)
+	{
+		Interlocked.Increment(ref _outCount);
+		_out.Enqueue(new OutRequest(peer, code, reason));
+	}
 
 	/// <summary>The largest message the other side inflates (<see cref="BulkCompression.Pack"/>'s limit).</summary>
 	public int MaxInflatedOut => _o.Role == 0 ? _o.MaxInflatedFromHostBytes : _o.MaxInflatedFromClientBytes;
@@ -224,14 +267,31 @@ public sealed class MpTransport : ITransport, IDisposable
 
 	public bool TryGetStats(PeerId peer, out PeerStats stats)
 	{
-		if (_byPeer.TryGetValue(peer, out var p))
+		if (_statsSnapshots.TryGetValue(peer, out var snap))
 		{
-			FillStats(p);
-			stats = p.Stats.Clone();
+			stats = snap.Clone();
 			return true;
 		}
 		stats = null;
 		return false;
+	}
+
+	private void RefreshStatsSnapshots(long now, bool force = false)
+	{
+		if (!force && !_statsDirty && now - _lastStatsMs < 25)
+		{
+			return;
+		}
+		_lastStatsMs = now;
+		_statsDirty = false;
+		foreach (var p in _byPeer.Values)
+		{
+			if (!p.Closed)
+			{
+				FillStats(p);
+				_statsSnapshots[p.Id] = p.Stats.Clone();
+			}
+		}
 	}
 
 	public void Poll()
@@ -274,6 +334,7 @@ public sealed class MpTransport : ITransport, IDisposable
 		long dispatchedBytes = 0;
 		while (_out.TryDequeue(out request))
 		{
+			Interlocked.Decrement(ref _outCount);
 			dispatched++;
 			dispatchedBytes += request.Payload.Length;
 			Dispatch(in request, now);
@@ -291,6 +352,7 @@ public sealed class MpTransport : ITransport, IDisposable
 				Service(p, now);
 			}
 		}
+		RefreshStatsSnapshots(now);
 	}
 
 	private (double PumpMs, int In, double HandleMs, int Sends, long SendBytes, double DispatchMs) _lastPoll;
@@ -315,6 +377,11 @@ public sealed class MpTransport : ITransport, IDisposable
 			}
 			return;
 		}
+		PumpControl(p);
+		if (p.Closed)
+		{
+			return;
+		}
 		if (p.StateAckDirty && now - p.LastStateSentMs >= _o.StateAckDelayMs)
 		{
 			SendStateFrame(p, FrameKind.Ack, default, 0, now);
@@ -330,7 +397,11 @@ public sealed class MpTransport : ITransport, IDisposable
 			}
 			p.LastPingSentMs = now;
 			var ping = new WireWriter(16).U32(p.NextPingId++).I64(_clock());
-			SendFrame(p, Channel.Control, FrameKind.Ping, ping.ToArray(), reliable: true);
+			SendControl(p, FrameKind.Ping, ping.ToArray());
+			if (p.Closed)
+			{
+				return;
+			}
 			p.Stats.PingsSent++;
 		}
 		long lastHeardMs = p.Stats.LastPongMs > 0 ? p.Stats.LastPongMs : p.Stats.ConnectedMs;
@@ -359,7 +430,62 @@ public sealed class MpTransport : ITransport, IDisposable
 		{
 			_log.Warn($"peer {p.Id}: {p.Reassembler.LastError}");
 		}
-		PumpBulk(p);
+		if (p.Control.Count == 0)
+		{
+			PumpBulk(p);
+		}
+	}
+
+	// Retries reliable Control frames that hit LinkSendResult.Busy in strict FIFO order before any Bulk fragments.
+	private void PumpControl(PeerState p)
+	{
+		while (p.Control.Count > 0 && !p.Closed)
+		{
+			var item = p.Control.Peek();
+			uint seq = SendFrame(p, Channel.Control, item.Kind, item.Payload.Span, reliable: true, out _);
+			if (seq == 0)
+			{
+				return;
+			}
+			p.Control.Dequeue();
+			p.ControlQueuedBytes -= item.Payload.Length;
+			_statsDirty = true;
+			if (item.Kind == FrameKind.Data)
+			{
+				p.Stats.Channels[(int)Channel.Control].MessagesSent++;
+				Core.LatencyTrace.Mark(Core.LatencyTrace.Sent, item.Payload.Span, (int)Channel.Control, p.Id.Value);
+			}
+		}
+	}
+
+	private void SendControl(PeerState p, FrameKind kind, ReadOnlyMemory<byte> payload)
+	{
+		if (p.Control.Count == 0)
+		{
+			uint seq = SendFrame(p, Channel.Control, kind, payload.Span, reliable: true, out var result);
+			if (seq != 0)
+			{
+				if (kind == FrameKind.Data)
+				{
+					p.Stats.Channels[(int)Channel.Control].MessagesSent++;
+					Core.LatencyTrace.Mark(Core.LatencyTrace.Sent, payload.Span, (int)Channel.Control, p.Id.Value);
+				}
+				return;
+			}
+			if (result != LinkSendResult.Busy)
+			{
+				return;
+			}
+		}
+		if (p.Control.Count >= MaxControlQueuedMessages || p.ControlQueuedBytes + payload.Length > MaxControlQueuedBytes)
+		{
+			_log.Warn($"peer {p.Id}: control send queue overflow ({p.Control.Count} msgs, {p.ControlQueuedBytes + payload.Length} B); disconnecting stalled peer");
+			Close(p, DisconnectCodes.PingTimeout, "control send queue overflow", byPeer: false, "local", notifyPeer: true);
+			return;
+		}
+		p.Control.Enqueue(new ControlOut(kind, payload));
+		p.ControlQueuedBytes += payload.Length;
+		_statsDirty = true;
 	}
 
 	// Feeds bulk fragments only while the link's reliable backlog is under the high-water mark,
@@ -393,6 +519,7 @@ public sealed class MpTransport : ITransport, IDisposable
 			{
 				p.Bulk.Dequeue();
 				p.BulkQueuedBytes -= bulk.Data.Length;
+				_statsDirty = true;
 				stats.MessagesSent++;
 				Core.LatencyTrace.Mark(Core.LatencyTrace.Sent, bulk.Data.Span, (int)Channel.Bulk, p.Id.Value);
 			}
@@ -442,9 +569,7 @@ public sealed class MpTransport : ITransport, IDisposable
 		switch (req.Channel)
 		{
 		case Channel.Control:
-			SendFrame(p, Channel.Control, FrameKind.Data, req.Payload.Span, reliable: true);
-			p.Stats.Channels[(int)Channel.Control].MessagesSent++;
-			Core.LatencyTrace.Mark(Core.LatencyTrace.Sent, req.Payload.Span, (int)Channel.Control, p.Id.Value);
+			SendControl(p, FrameKind.Data, req.Payload);
 			break;
 		case Channel.State:
 			SendStateFrame(p, FrameKind.Data, req.Payload.Span, req.Token, now);
@@ -453,6 +578,13 @@ public sealed class MpTransport : ITransport, IDisposable
 			break;
 		case Channel.Bulk:
 			var data = req.Payload;
+			long maxBulkQueuedBytes = Math.Max((long)_o.MaxBulkMessageBytes * 2L, 512L << 20);
+			if (p.Bulk.Count >= MaxBulkQueuedMessages || p.BulkQueuedBytes + data.Length > maxBulkQueuedBytes)
+			{
+				_log.Warn($"peer {p.Id}: bulk send queue overflow ({p.Bulk.Count} msgs, {p.BulkQueuedBytes + data.Length} B); disconnecting stalled peer");
+				Close(p, DisconnectCodes.PingTimeout, "bulk send queue overflow", byPeer: false, "local", notifyPeer: true);
+				return;
+			}
 			var bulk = new BulkOut { TransferId = p.NextTransferId++, Data = data, Count = Fragmenter.CountFor((uint)data.Length, (uint)_o.FragmentPayload) };
 			// A big message (a world's initial batch: ~0.3 s for 52 MiB) is deflated on a worker; pings and acks of every
 			// player keep flowing meanwhile (0.17.4 deflated it here, on the network thread).
@@ -493,19 +625,24 @@ public sealed class MpTransport : ITransport, IDisposable
 
 	// Returns the frame's sequence number, or 0 if the link refused it.
 	private uint SendFrame(PeerState p, Channel ch, FrameKind kind, ReadOnlySpan<byte> payload, bool reliable)
+		=> SendFrame(p, ch, kind, payload, reliable, out _);
+
+	private uint SendFrame(PeerState p, Channel ch, FrameKind kind, ReadOnlySpan<byte> payload, bool reliable, out LinkSendResult result)
 	{
 		uint seq = p.TxSeq[(uint)ch] + 1;
 		byte[] frame = new byte[Frame.HeaderSize + payload.Length];
 		Frame.Write(frame, new FrameHeader(ch, kind, seq, 0));
 		payload.CopyTo(frame.AsSpan(Frame.HeaderSize));
-		var result = _link.Send(p.Conn, ch, reliable, frame);
+		result = _link.Send(p.Conn, ch, reliable, frame);
 		if (result != LinkSendResult.Ok)
 		{
 			if (result == LinkSendResult.Busy)
 			{
 				p.Stats.SendBusy++;
 			}
-			_log.WarnOnce($"send-{result}-{p.Id}-{ch}", $"peer {p.Id}: link refused {ch}/{kind} frame ({result})");
+			_log.WarnOnce($"send-{result}-{p.Id}-{ch}", ch == Channel.Control && result == LinkSendResult.Busy && kind != FrameKind.Hello && kind != FrameKind.Bye
+				? $"peer {p.Id}: link busy on {ch}/{kind} frame; queued for retry"
+				: $"peer {p.Id}: link refused {ch}/{kind} frame ({result})");
 			return 0;
 		}
 		p.TxSeq[(uint)ch] = seq;
@@ -539,6 +676,8 @@ public sealed class MpTransport : ITransport, IDisposable
 				p.Stats.ConnectedMs = now;
 				_byConn[e.Conn] = p;
 				_byPeer[peerId] = p;
+				_statsSnapshots[peerId] = p.Stats.Clone();
+				_statsDirty = true;
 				SendHello(p);
 				_log.Info($"link up to {peerId} (conn {e.Conn}), Hello sent");
 			}
@@ -636,7 +775,7 @@ public sealed class MpTransport : ITransport, IDisposable
 		{
 			var pong = new WireWriter(payload.Length);
 			pong.Bytes(payload);
-			SendFrame(p, Channel.Control, FrameKind.Pong, pong.ToArray(), reliable: true);
+			SendControl(p, FrameKind.Pong, pong.ToArray());
 			break;
 		}
 		case FrameKind.Pong:
@@ -805,11 +944,14 @@ public sealed class MpTransport : ITransport, IDisposable
 				}
 			}
 		}
-		if (claimedId != 0 && claimedId != PeerAlias.SteamOf(p.Id.Value) && _link.AuthenticatesPeers)
+		ulong authenticatedId = PeerAlias.SteamOf(p.Id.Value);
+		if (claimedId != 0 && claimedId != authenticatedId && _link.AuthenticatesPeers)
 		{
-			_log.Warn($"peer {p.Id}: Hello claims id {claimedId}");
+			_log.Warn($"peer {p.Id}: Hello claims id {claimedId} (authenticated {authenticatedId}); disconnecting");
+			Close(p, DisconnectCodes.ProtocolError, "Hello SteamID mismatch", byPeer: false, "local", notifyPeer: true);
+			return;
 		}
-		p.Stats.RemoteSteamId = claimedId;
+		p.Stats.RemoteSteamId = _link.AuthenticatesPeers ? authenticatedId : claimedId;
 		if (role == _o.Role)
 		{
 			_log.Warn($"peer {p.Id}: both sides are {(role == 0 ? "host" : "client")}");
@@ -827,6 +969,9 @@ public sealed class MpTransport : ITransport, IDisposable
 		p.Stats.RemoteName = name;
 		p.Stats.RemotePluginVersion = pluginVersion;
 		p.Stats.RemoteGameVersion = gameVersion;
+		FillStats(p);
+		_statsSnapshots[p.Id] = p.Stats.Clone();
+		_statsDirty = true;
 		RefreshPeers();
 		_log.Info($"handshake OK with {p.Id} '{name}' ({(role == 0 ? "host" : "client")}, plugin {pluginVersion}, game {gameVersion})");
 		try
@@ -881,6 +1026,8 @@ public sealed class MpTransport : ITransport, IDisposable
 			return;
 		}
 		p.Closed = true;
+		p.Control.Clear();
+		p.ControlQueuedBytes = 0;
 		if (notifyPeer)
 		{
 			var bye = new WireWriter(32 + reason.Length).I32(code).Str(reason);
@@ -895,6 +1042,7 @@ public sealed class MpTransport : ITransport, IDisposable
 		if (_byPeer.TryGetValue(p.Id, out var current) && current == p)
 		{
 			_byPeer.Remove(p.Id);
+			_statsSnapshots.TryRemove(p.Id, out _);
 		}
 		bool wasReady = p.Ready;
 		RefreshPeers();

@@ -90,6 +90,9 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 	}
 
 	private readonly ConcurrentDictionary<ushort, Joiner> _joiners = new();
+	private readonly List<(ushort ClientId, Entity Character)> _remoteJoiners = new();
+	private readonly List<(ushort ClientId, Entity Character)> _allJoiners = new();
+	private long _socialMembershipVersion;
 
 	/// <summary>Server: the characters of the players joined now (test rigs).</summary>
 	internal List<Entity> JoinedCharacters => _joiners.Values.Select(j => j.Character).OfType<Entity>().ToList();
@@ -265,6 +268,15 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 		OwnNet.Join(user, bytes => host.SendSnapshot(peer, bytes, user.Id), why => host.DropPeer(peer, why));
 	}
 
+	public void QueueRequested(PeerId peer, ushort clientId)
+	{
+		var host = _host;
+		if (host == null || host.Players().FirstOrDefault(p => p.ClientId == clientId && p.Peer == peer) is not { } record) return;
+		var user = UserOf(peer, record.Key);
+		_userOf[peer] = user;
+		OwnNet.RequestJoinSlot(user);
+	}
+
 	/// <summary>The hosted world unloaded (a co-op host loads another one): every player's game had that world, so each
 	/// connection closes as a loss and the player's game joins again by itself, into whatever world is hosted then.</summary>
 	public void WorldGone()
@@ -384,6 +396,7 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 				if (identities.TryGetIdentityOf(who.User != default ? who.User : SteamUsers.UserOf(who.SteamId)) is not { } identity) continue;
 				_unidentified.TryRemove(clientId, out _);
 				_identityOf[clientId] = (long)identity;
+				_socialMembershipVersion++;
 				_log.Info($"keen host: ClientId {clientId} '{who.Name}' is IdentityId {(long)identity}");
 				host.PlayerIdentified(clientId, (long)identity, (long)identity);
 				if ((long)identity == PlayerIdentities.HotfixIdentity && Y51_SE2Online.Dedicated.DedicatedRuntime.Requested && Social is { } social)
@@ -411,7 +424,15 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 			if (identities != null) ShareResearch(session, identities);
 		}
 		UpdateSpawns(session, host, identities);
-		try { KeenNetcode.OwnMotion.ServerTick(session, _joiners.Values.Where(j => !j.Local).Select(j => (j.ClientId, j.Character)), host, _ids!); }
+		_remoteJoiners.Clear();
+		_allJoiners.Clear();
+		foreach (var j in _joiners.Values)
+		{
+			var entry = (j.ClientId, j.Character);
+			_allJoiners.Add(entry);
+			if (!j.Local) _remoteJoiners.Add(entry);
+		}
+		try { KeenNetcode.OwnMotion.ServerTick(session, _remoteJoiners, host, _ids!); }
 		catch (Exception ex) { _log.WarnOnce("own-motion-server", "own motion: server tick failed: " + ex); }
 		_hostIdentity = Y51_SE2Online.Dedicated.DedicatedRuntime.Requested ? 0 : identities != null ? (long)identities.LocalIdentity : 0;
 		if (host.HostIdentity != _hostIdentity) host.HostIdentity = _hostIdentity;
@@ -420,15 +441,16 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 		if (Social is { } selfTestSocial) KeenNetcode.SelfTest.Server(session, selfTestSocial, _log);
 		SelfTestBring(session);
 		KeenNetcode.MotionProbe.ServerTick(session, _hostIdentity);
-		KeenNetcode.CruiseProbe.ServerTick(session, KeenNetcode.CruiseProbe.HostToo ? new[] { ((ushort)0, _hostCharacterServer) } : _joiners.Values.Select(j => (j.ClientId, j.Character)));
+		KeenNetcode.CruiseProbe.ServerTick(session, KeenNetcode.CruiseProbe.HostToo ? new[] { ((ushort)0, _hostCharacterServer) } : _allJoiners);
 		KeenNetcode.BuildProbe.Server(session, _log);
-		KeenNetcode.OwnMotionProbe.ServerTick(session, _joiners.Values.Where(j => !j.Local).Select(j => (j.ClientId, j.Character)));
+		KeenNetcode.OwnMotionProbe.ServerTick(session, _remoteJoiners);
 		KeenNetcode.AnimSyncProbe.ServerTick(session);
 #endif
 		UpdateAdmin(session);
 		PublishPcu(session);
 		if (NetHost.NetSession.Current?.Options is { } streamingOptions) KeenNetcode.Streaming.Tick(session, streamingOptions.StreamingRadiusMeters, _identityOf.Count, _log);
 		UpdateGps(session);
+		UpdateFactionMarkers(session, now);
 		UpdatePings();
 		UpdateHacks(session);
 		UpdateTrades(session);
@@ -437,6 +459,7 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 		UpdatePunches();
 		UpdateVoicePositions();
 		UpdateNametagRoster(session);
+		UpdateConnectedUsers(session, host, now);
 		// Seated characters stay free physics characters the seat only pins: in gravity their speed climbs unless held.
 		if (!_seatHoldFailed)
 		{
@@ -454,22 +477,43 @@ internal sealed partial class HostWorld : IHostWorld, IPingWorld
 			if (character.Get<Keen.Game2.Simulation.WorldObjects.Characters.CharacterLifeComponent>().IsAlive) characters.TryAdd(TeamPermissions.OwnerOf(character), character);
 		}
 		var online = new System.Collections.Generic.HashSet<ushort>();
+		bool membershipChanged = false;
 		foreach (var record in host.Players())
 		{
 			if (record.Peer is not PeerId peer) continue;
 			online.Add(record.ClientId);
-			var joiner = _joiners.GetOrAdd(record.ClientId, id => new Joiner { ClientId = id });
+			bool added = false;
+			var joiner = _joiners.GetOrAdd(record.ClientId, id => { added = true; return new Joiner { ClientId = id }; });
+			if (added) membershipChanged = true;
 			joiner.Peer = peer;
 			joiner.Name = record.Name;
-			joiner.Character = characters.TryGetValue(IdentityOf(record.ClientId), out Entity c) ? c : null;
+			Entity nextChar = characters.TryGetValue(IdentityOf(record.ClientId), out Entity c) ? c : null;
+			if ((joiner.Character != null) != (nextChar != null)) membershipChanged = true;
+			joiner.Character = nextChar;
 			joiner.NetId = joiner.Character != null ? _ids!.GetOrAssign(joiner.Character) : 0;
+			if (joiner.Character != null) FillControlled(session, IdentityOf(record.ClientId), joiner.Character, record.Name);
 			// Server status and host stats read the record: Playing once the player has a living character.
 			record.CharacterNetId = joiner.NetId;
 		}
-		foreach (ushort gone in _joiners.Keys.Where(id => !online.Contains(id))) _joiners.TryRemove(gone, out _);
+		foreach (ushort gone in _joiners.Keys.Where(id => !online.Contains(id)))
+		{
+			if (_joiners.TryRemove(gone, out _)) membershipChanged = true;
+		}
+		if (membershipChanged) _socialMembershipVersion++;
 		_hostCharacterServer = identities != null && characters.TryGetValue((long)identities.LocalIdentity, out Entity own) ? own : null;
 	}
 
+
+	// NPC sleep, cargo ships and contracts find players only through this record, which only the player's own game fills
+	// (ControlPerPlayerData.StoreControlledEntity). When that never reached the server, NPCs slept and spawned around the host alone.
+	private void FillControlled(Session session, long identity, Entity character, string name)
+	{
+		if (identity == 0) return;
+		var data = session.Get<Keen.Game2.Simulation.GameSystems.Player.IPerPlayerData>().GetPerPlayerData<Keen.Game2.Simulation.GameSystems.Control.ControlPerPlayerData>(new Keen.Game2.Simulation.GameSystems.Ownership.IdentityId(identity));
+		if (data.LastControlledEntity is { } held && !Y51_SE2Online.SyncEngine.EngineCodec.IsDead(held)) return;
+		data.LastControlledEntity = character;
+		_log.Info($"npc presence: {name} had no controlled entity on the server; set to their character");
+	}
 
 	private static void StopInput(Entity entity)
 	{

@@ -4,6 +4,29 @@ using System.Text;
 
 namespace Y51_SE2Online.Sync;
 
+public readonly record struct JoinModProgress(
+	string Summary,
+	int Index,
+	int Count,
+	string Name,
+	ulong ItemReceived,
+	ulong ItemTotal,
+	double OverallFraction,
+	double BytesPerSecond);
+
+public readonly record struct JoinMenuView(
+	string Server,
+	string World,
+	JoinStage Stage,
+	bool HasModProgress,
+	JoinModProgress Mod,
+	int QueuePosition,
+	int QueueTotal,
+	long QueueElapsedMs,
+	long StageElapsedMs,
+	string TipKey,
+	string TipText);
+
 public sealed class JoinProgress
 {
 	public const int PlayingToastSeconds = 8;
@@ -23,6 +46,13 @@ public sealed class JoinProgress
 	private string? _detail;
 
 	private string? _mods;
+	private double _modsFraction = -1;
+	private bool _hasModInfo;
+	private JoinModProgress _modInfo;
+
+	private int _queuePos;
+	private int _queueTotal;
+	private long _queuedSinceMs;
 
 	private int _attempt;
 
@@ -119,11 +149,93 @@ public sealed class JoinProgress
 	}
 
 	/// <summary>The Workshop download line shown while loading, or null once the host's mods are in.</summary>
-	public void SetMods(string? line)
+	public void SetMods(string? line, double fraction)
 	{
 		lock (_sync)
 		{
 			_mods = line;
+			_modsFraction = fraction;
+			_hasModInfo = line != null;
+			_modInfo = line == null ? default : new JoinModProgress(line, 0, 0, line, 0, 0, fraction, 0);
+		}
+	}
+
+	/// <summary>Structured Workshop mod download progress, or null once the host's mods are in.</summary>
+	public void SetModProgress(JoinModProgress? mod)
+	{
+		lock (_sync)
+		{
+			if (mod is { } m)
+			{
+				_mods = m.Summary;
+				_modsFraction = m.OverallFraction;
+				_hasModInfo = true;
+				_modInfo = m;
+			}
+			else
+			{
+				_mods = null;
+				_modsFraction = -1;
+				_hasModInfo = false;
+				_modInfo = default;
+			}
+		}
+	}
+
+	/// <summary>Updates the server-reported join queue position (0 = slot opened).</summary>
+	public void SetQueue(int position, int total, long now)
+	{
+		lock (_sync)
+		{
+			int prev = _queuePos;
+			_queuePos = Math.Max(0, position);
+			_queueTotal = _queuePos > 0 ? Math.Max(_queuePos, total) : 0;
+			if (_queuePos > 0 && prev == 0) _queuedSinceMs = now;
+			else if (_queuePos == 0) _queuedSinceMs = 0;
+		}
+	}
+
+	public void ClearQueue()
+	{
+		lock (_sync)
+		{
+			_queuePos = 0;
+			_queueTotal = 0;
+			_queuedSinceMs = 0;
+		}
+	}
+
+	public int QueuePosition
+	{
+		get
+		{
+			lock (_sync) return _queuePos;
+		}
+	}
+
+	/// <summary>Snapshot for the unified menu modal (Workshop mods and join queue) while still at the menu.</summary>
+	public JoinMenuView? MenuView(long now)
+	{
+		lock (_sync)
+		{
+			bool showMods = _hasModInfo && _stage is >= JoinStage.Connecting and <= JoinStage.Receiving;
+			bool showQueue = _stage == JoinStage.Queued;
+			if (!showMods && !showQueue) return null;
+			var tip = LoadScreenLayout.Tip(_flavourSeed, now);
+			long queueElapsed = _queuedSinceMs > 0 ? Math.Max(0L, now - _queuedSinceMs) : Math.Max(0L, now - _stageSinceMs);
+			long stageElapsed = Math.Max(0L, now - _stageSinceMs);
+			return new JoinMenuView(
+				Cut(_host, 48),
+				_world == null ? "" : Cut(_world, 48),
+				_stage,
+				showMods,
+				showMods ? _modInfo : default,
+				_queuePos,
+				_queueTotal,
+				queueElapsed,
+				stageElapsed,
+				tip.Key,
+				tip.Title + ": " + tip.Text);
 		}
 	}
 
@@ -286,6 +398,12 @@ public sealed class JoinProgress
 			_receivedBase = -1L;
 			_download.Reset();
 			_entitiesBuilt = _entitiesTotal = 0;
+			_mods = null;
+			_modsFraction = -1;
+			_hasModInfo = false;
+			_modInfo = default;
+			_queuePos = _queueTotal = 0;
+			_queuedSinceMs = 0;
 			_inGame = false;
 			_stage = JoinStage.Connecting;
 			_stageSinceMs = now;
@@ -338,6 +456,8 @@ public sealed class JoinProgress
 		}
 		case JoinStage.WaitingForHostWorld:
 			return Toast("Connected; " + host + " is not in a world yet.");
+		case JoinStage.Queued:
+			return Toast(_queuePos > 0 ? $"Waiting in join queue (#{_queuePos} of {_queueTotal})..." : "Waiting for world transfer slot...");
 		case JoinStage.Receiving:
 			return new JoinText(Cut("Joining: receiving " + progress, 56), Detailed(now), 0);
 		case JoinStage.Loading:
@@ -458,7 +578,9 @@ public sealed class JoinProgress
 			double seconds = Math.Max(0.5, (now - _receivingSinceMs) / 1000.0);
 			double rate = _download.BytesPerSecond > 0 ? _download.BytesPerSecond : _received / seconds;
 			// SE2 4.0 does not say how big the world is: without a size the bar eases towards 40% as data comes in.
-			double got = _expected > 0 ? Math.Min(1.0, (double)_received / _expected) : 1 - Math.Exp(-_received / (16.0 * 1024 * 1024));
+			double got = _expected > 0 ? Math.Min(1.0, (double)_received / _expected)
+				: _download.Total > 0 ? Math.Min(1.0, (double)_download.Received / _download.Total)
+				: 1 - Math.Exp(-Math.Max(_received, _download.Received) / (16.0 * 1024 * 1024));
 			percent = got * 40;
 			string eta = _expected > 0 && rate > 1024 && _received < _expected ? "  /  " + Clock((long)((_expected - _received) / rate * 1000)) + " left" : "";
 			what = _expected > 0
@@ -466,11 +588,13 @@ public sealed class JoinProgress
 				: _download.Started ? $"{_download.Describe()} from {Cut(_host, 32)}"
 				: $"{Mib(_received)} MiB from {Cut(_host, 32)}  /  {Mib((long)rate)} MiB/s";
 			if (_mods != null) what += "\n" + _mods;
+			if (_mods != null && _modsFraction >= 0) percent = _modsFraction * 100;
 			break;
 		}
 		case JoinStage.Loading:
 			percent = 40 + 55 * (1 - Math.Exp(-(now - _loadingSinceMs) / 15000.0));
 			what = _mods ?? (_download.Received > 0 || _received > 0 ? $"Building the world, {(_download.Started ? _download.Describe() : Mib(_received) + " MiB")} received  /  {Clock(now - _loadingSinceMs)}" : $"Terrain, planets and physics  /  {Clock(now - _loadingSinceMs)}");
+			if (_mods != null && _modsFraction >= 0) percent = _modsFraction * 100;
 			break;
 		case JoinStage.Building:
 		{
@@ -506,6 +630,23 @@ public sealed class JoinProgress
 			case JoinStage.LookingForHost: return (DialogKind.Progress, "Joining", detail ?? "Looking for a friend who is hosting...", key);
 			case JoinStage.Connecting: return (DialogKind.Progress, "Joining " + host, "Connecting" + attempt + "..." + (detail != null ? "\n" + detail : ""), key);
 			case JoinStage.WaitingForHostWorld: return (DialogKind.Progress, "Joining " + host, "Connected. Waiting for the host to open a world...", key);
+			case JoinStage.Queued:
+			{
+				long waited = _queuedSinceMs > 0 ? Math.Max(0L, now - _queuedSinceMs) : Math.Max(0L, now - _stageSinceMs);
+				string title = "Joining " + (_world != null ? Cut(_world, 40) : host);
+				string tip = Tips[(int)(Math.Max(0, now) / 6000 % Tips.Length)];
+				if (_queuePos > 0)
+				{
+					int ahead = _queuePos - 1;
+					string aheadText = ahead == 0 ? "Next up" : ahead == 1 ? "1 player ahead" : $"{ahead} players ahead";
+					int span = 16;
+					int step = (int)(Math.Max(0L, now) / 140 % (span * 2));
+					int idx = step <= span ? step : span * 2 - step;
+					string bar = $"[{new string('.', idx)}===={new string('.', span - idx)}]   #{_queuePos} / {_queueTotal}";
+					return (DialogKind.Download, title, $"Waiting in join queue...\n{bar}\n{aheadText}  /  Server transfers one world at a time  /  {Clock(waited)}\n\nTip: {tip}", _joinNo + ":queued");
+				}
+				return (DialogKind.Download, title, $"Waiting for world transfer slot...\nWaited {Clock(waited)}\n\nTip: {tip}", _joinNo + ":queued");
+			}
 			// The game's own reconnect prompt handles a loss SE2 Online does not rejoin (a join the game started itself).
 			case JoinStage.Lost when !_rejoinKey: return (DialogKind.None, "", "", key);
 			case JoinStage.Lost when _autoRejoin: return (DialogKind.Progress, "Connection lost", "Lost the connection to " + host + "." + (detail != null ? "\n" + detail : "") + "\n" + (_inGame ? "Returning to the main menu, then rejoining..." : "Rejoining..."), key);

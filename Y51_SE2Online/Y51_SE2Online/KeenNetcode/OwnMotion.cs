@@ -17,7 +17,9 @@ using Keen.VRage.DCS.Components;
 using Keen.VRage.Game.Multiplayer;
 using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Multiplayer.Sessions;
+using Keen.VRage.Physics;
 using Keen.VRage.Physics.Character;
+using Keen.VRage.Physics.Queries;
 using Keen.VRage.Physics.Data;
 using Y51_SE2Online.Core;
 using Y51_SE2Online.NetHost;
@@ -76,6 +78,40 @@ internal static class OwnMotion
 	}
 
 	private static readonly bool JetSkipOff = System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "jetskip:off");
+	private static readonly bool RatePaceOff = System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "ratepace:off");
+	private static uint _lastAckSeq;
+	private static double _rateSkipBudget;
+	private static long _rateSkipsTaken;
+
+	private static bool RatePacingEnabled => SyncEngine.MpMenu.Settings.SlowServerPacing && !RatePaceOff && !TickPaceOff && !OwnStatePrediction.Off;
+
+	private static bool TryTakeRateSkip(Entity own, bool standing, bool walking, bool blocked)
+	{
+		if (!RatePacingEnabled || !_answered)
+		{
+			_rateSkipBudget = 0;
+			return false;
+		}
+		double rate = MotionSmoothing.ServerRate;
+		int inFlight = (int)unchecked(_seq - _lastAckSeq);
+		if (rate >= 0.97 || inFlight <= 3)
+		{
+			_rateSkipBudget = 0;
+			return false;
+		}
+		double surplus = 1.0 - rate;
+		if (inFlight > 8) surplus += Math.Min(0.15, (inFlight - 8) * 0.02);
+		surplus = Math.Min(0.5, surplus);
+		_rateSkipBudget = Math.Min(1.5, _rateSkipBudget + surplus);
+		if (_rateSkipBudget < 1.0 || blocked) return false;
+		var state = own.TryGet<CharacterMovementComponent>()?.CurrentMovementState;
+		bool ok = standing || walking || state == CharacterMovementState.Ground
+			|| (!JetSkipOff && state == CharacterMovementState.Jetpack && own.Data.TryGet<RigidBodyData>(out var body) && RelativeSpeed(own, body) < 15f);
+		if (!ok) return false;
+		_rateSkipBudget -= 1.0;
+		_rateSkipsTaken++;
+		return true;
+	}
 
 	// A stall of this game (0.2-1.3 s a few times a minute: an autosave, a GC) is followed by the missed ticks back to
 	// back. Each of them predicted the character and sent an input: about 36 inputs in 100 ms after a 0.6 s stall, over the
@@ -188,6 +224,11 @@ internal static class OwnMotion
 		_deckWas = null;
 		MotionSmoothing.Deck = null;
 		lock (HeldFrames) HeldFrames.Clear();
+		DampersWereOn.Clear();
+		ServerExitWaits.Clear();
+		LeftBodies.Clear();
+		_movingGrids.Clear();
+		_movingGridsSession = null;
 	}
 
 	/// <summary>The own character while this game predicts its toggles (<see cref="OwnStatePrediction"/>).</summary>
@@ -296,6 +337,14 @@ internal static class OwnMotion
 	private static bool Seated(Entity character)
 		=> character.TryGet<CharacterMovementComponent>()?.CurrentMovementState == CharacterMovementState.Sitting || character.AsInterface<ISeatable>()?.CurrentSeat != null;
 
+	// The ship a seated character's seat is on (its top grid), when that is a dynamic body: the frame it stands up in.
+	private static Entity? SeatGridOf(Entity character)
+	{
+		Entity? grid = character.AsInterface<ISeatable>()?.CurrentSeat?.Entity;
+		for (int depth = 0; grid?.TryGet<HierarchyComponent>()?.Parent is { } up && depth < 16; depth++) grid = up;
+		return grid != null && !EngineCodec.IsDead(grid) && grid.Data.Has<DynamicTag>() ? grid : null;
+	}
+
 	private static bool Alive(Entity character) => !EngineCodec.IsDead(character) && character.TryGet<CharacterLifeComponent>()?.IsAlive == true;
 
 	/// <summary>Client session thread, after each update (one simulation tick).</summary>
@@ -314,12 +363,17 @@ internal static class OwnMotion
 			_answered = false;
 			_serverStates = false;
 			Pace.Reset();
+			_rateSkipBudget = 0;
 			_skipFrozen = null;
 			Recent.Clear();
 			Correction.Reset();
 			StateCheck.Reset();
 			OwnStatePrediction.Reset();
 			while (OwnMotionInbox.Poses.TryDequeue(out _)) { }
+			_serverParentWas = 0;
+			_clientDropSeq = 0;
+			_exitFromSeq = 0;
+			_exitUntilSeq = 0;
 		}
 		if (!ClientEnabled || client == null)
 		{
@@ -363,6 +417,15 @@ internal static class OwnMotion
 				Correction.Reset();
 				StateCheck.Reset();
 				OwnStatePrediction.Reset();
+				_pendingResync = null;
+				// A resync that comes while this game still has the character seated (the server saw it stand up first) is
+				// kept for a second: dropped, the character stayed where this game's own stand-up put it, 3-4 m from the
+				// server's in a moving ship (the server sends a resync once). Applied below when it stands up.
+				if (!drive && own != null)
+				{
+					_pendingResync = pose;
+					_pendingResyncMs = MpClock.NowMs();
+				}
 				if (drive)
 				{
 					Rebase(own!, pose, ids, $"the server moved this character (epoch {_epoch})");
@@ -383,6 +446,15 @@ internal static class OwnMotion
 			MotionSmoothing.Deck = null;
 			return;
 		}
+		if (_pendingResync is { } waiting)
+		{
+			_pendingResync = null;
+			if (waiting.Epoch == _epoch && now - _pendingResyncMs <= 1000)
+			{
+				Rebase(own!, waiting, ids, $"the server moved this character (epoch {_epoch}; the resync came while seated, applied {now - _pendingResyncMs} ms later)");
+				if (waiting.State is byte resynced && _serverStates && OwnStatePrediction.Differs(own!, resynced)) OwnStatePrediction.Take(own!, resynced, "resync");
+			}
+		}
 		_ownEntity = own;
 		_own = own!.DEntity;
 		_driving = true;
@@ -392,11 +464,17 @@ internal static class OwnMotion
 			if (cut.Distance(standsAt) < VoxelCutReach) Correction.Blind(_seq);
 		if (ack is { } a)
 		{
+			_lastAckSeq = a.Seq;
 			own.Data.TryGet<ControlData>(out var ownControl);
 			own.Data.TryGet<RigidBodyData>(out var ownBody);
 			bool atRest = ownControl.Movement == Vector3.Zero && !_jumpPending && RelativeSpeed(own, ownBody) < 0.3f;
 			// Aiming a placement turns the mouse, which would leave only the 0.5 deg band: placing uses the steady 2 deg one.
 			Correction.FlyingSpeed = Flying(own) ? RelativeSpeed(own, ownBody) : 0;
+			if (RefModel)
+			{
+				AdoptServerExit(own!, a);
+				AdoptServerFrame(own!, a, ids);
+			}
 			switch (Correction.Measure(a.Seq, a.Parent, a.Position, a.Velocity, a.Rotation, standing: atRest, steady: ownControl.Rotation == Vector3.Zero || SyncEngine.BuildGhosts.LocalPlacing, onDeck: !DeckVelocityOff && OnMovingDeck(own)))
 			{
 			case OwnCorrection.Outcome.Rebase:
@@ -462,7 +540,10 @@ internal static class OwnMotion
 			_skipFrozen = null;
 			Thaw(own, held);
 		}
-		else if (Pace.Wanted > 0 && SkipConditions(own) is var (standing, walking, blocked) && Pace.TryTake(standing, walking, blocked, _seq + 1, now))
+		else if ((Pace.Wanted > 0 || (RatePacingEnabled && _answered && MotionSmoothing.ServerRate < 0.97f))
+			&& SkipConditions(own) is var (standing, walking, blocked)
+			&& ((Pace.Wanted > 0 && Pace.TryTake(standing, walking, blocked, _seq + 1, now))
+				|| TryTakeRateSkip(own, standing, walking, blocked)))
 		{
 			// The server ticks slower than this game: one of its ticks is left out here (the character holds still, no
 			// input is made) instead of the server merging two inputs into one tick, which costs a tick of travel.
@@ -477,6 +558,7 @@ internal static class OwnMotion
 		}
 		var input = InputOf(own);
 		var (parent, frame) = FrameOf(own, ids);
+		if (RefModel) BrakeAgainstFrame(own, parent, ids);
 		var at = own.Data.GetWorldTransform();
 		own.Data.TryGet<RigidBodyData>(out var body);
 		var relative = frame is { } f ? WorldTransform.GetRelativeTransform(at, f) : at;
@@ -497,7 +579,7 @@ internal static class OwnMotion
 		_ownAt = own.Data.GetWorldTransform().Position;
 		Recent.Insert(0, input);
 		if (Recent.Count > OwnInputs.Redundancy) Recent.RemoveAt(Recent.Count - 1);
-		client.SendOwnInputs(OwnInputs.Encode(_epoch, _seq, Recent, toggles: !OwnStatePrediction.Off, paced: !TickPaceOff && !OwnStatePrediction.Off));
+		client.SendOwnInputs(OwnInputs.Encode(_epoch, _seq, Recent, toggles: !OwnStatePrediction.Off, paced: !TickPaceOff && !OwnStatePrediction.Off, shownAt: RefModel ? MotionSmoothing.ShownServerTime : 0));
 		if (MotionTrace.Recording)
 		{
 			_inputsThisSecond++;
@@ -518,7 +600,7 @@ internal static class OwnMotion
 		if (now - _statsLogMs >= 30000)
 		{
 			_statsLogMs = now;
-			GameLog.Instance.Info($"own motion: {DescribeCorrection()}; {OwnStatePrediction.Stats}{(_serverStates ? "" : " (the server does not take toggles from inputs)")}; {Pace.Taken} ticks skipped for the server ({Pace.Asked} asked); carried with the deck {DeckCarried} ticks (largest speed change {DeckCarryMax:0.0} m/s), {Correction.DeckVelocityKept} deck velocity corrections left out");
+			GameLog.Instance.Info($"own motion: {DescribeCorrection()}; {OwnStatePrediction.Stats}{(_serverStates ? "" : " (the server does not take toggles from inputs)")}; {Pace.Taken} ticks skipped for the server ({Pace.Asked} asked, {_rateSkipsTaken} rate-paced); carried with the deck {DeckCarried} ticks (largest speed change {DeckCarryMax:0.0} m/s), {Correction.DeckVelocityKept} deck velocity corrections left out");
 		}
 	}
 
@@ -655,8 +737,14 @@ internal static class OwnMotion
 	private static void Rebase(Entity own, in OwnPose pose, SessionIds ids, string why)
 	{
 		var at = ToWorld(pose, ids, out var parent);
+		_serverParentWas = pose.Parent;
 		own.Data.SetWorldTransform(at);
-		lock (HeldFrames) HeldFrames.Forget(own.DEntity);
+		lock (HeldFrames)
+		{
+			// Reference model: the frame the server placed it in stays this game's frame (the server keeps it too).
+			if (RefModel && parent != null && !EngineCodec.IsDead(parent) && parent.Data.Has<DynamicTag>()) HeldFrames.Set(own.DEntity, parent);
+			else HeldFrames.Forget(own.DEntity);
+		}
 		if (!SoftSyncOff && own.Data.TryGet<SoftTransform>(out var soft))
 		{
 			soft.Value = at;
@@ -690,14 +778,29 @@ internal static class OwnMotion
 	private static long _deckWasFrame;
 	private static Vector3 _carried;
 	private static bool _carriedValid;
+	// A resync that came while this game had the character seated, and when (ms).
+	private static OwnPose? _pendingResync;
+	private static long _pendingResyncMs;
 	private static WorldTransform _deckWasAt;
 	internal static long DeckCarried;
 	internal static double DeckCarryMax;
 
-	// Standing or walking on a grid that moves (not one at rest, not a planet or station).
-	private static Entity? DeckUnder(Entity own)
+	/// <summary>Every grid whose box, <paramref name="pad"/> wider, holds <paramref name="character"/>. A co-op host's game
+	/// has no support contacts or MotionParent for its own character, so <see cref="DeckUnder"/> finds nothing there.</summary>
+	internal static IEnumerable<Entity> GridsAround(Session session, Entity character, double pad)
 	{
-		var under = Parent(own, motionParent: false);
+		var at = character.Data.GetWorldTransform().Position;
+		foreach (Entity grid in session.GetEntitiesOfType<Keen.Game2.Simulation.WorldObjects.CubeGrids.CubeGridComponent>())
+			if (BoundingBoxData.TryGetWorldOriented(grid.Data) is { } box && box.Inflate(pad).Contains(in at)) yield return grid;
+	}
+
+	// Standing or walking on a grid that moves (not one at rest, not a planet or station).
+	internal static Entity? DeckUnder(Entity own, bool motionParent = false)
+	{
+		// With the reference model a ship only, as for the frame (ShipUnderfoot): a character played back here under the
+		// feet switched the deck between it and the ship nearly every tick, and the carry dropped out at each switch.
+		if (!motionParent && RefModel) return ShipUnderfoot(own);
+		var under = Parent(own, motionParent);
 		if (under == null || EngineCodec.IsDead(under) || !under.Data.Has<DynamicTag>()) return null;
 		return under;
 	}
@@ -796,6 +899,15 @@ internal static class OwnMotion
 	// held, and only while it moves. Static bodies (planets, flora, stations) are world space.
 	// -y51online:gridframe:off: the support or MotionParent while it moves, as before.
 	private static readonly bool GridFrameOff = System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "gridframe:off");
+
+	// The reference model (ReferenceFrame) runs on both sides alike: a server only lets in games with its own plugin version.
+	// -y51online:refmodel:off goes back to the rule above (set it on the server and in the player's game, as gridframe:off).
+	private static readonly bool RefModel = !System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "refmodel:off");
+	// Server, while PoseOf works out a frame: how many seconds behind the player's picture was for the input (0: unknown),
+	// and the ship a switch there came into or left (ShiftToPicture).
+	[System.ThreadStatic] private static float _pictureLag;
+	[System.ThreadStatic] private static Entity? _shiftShip;
+	[System.ThreadStatic] private static bool _shiftEnter;
 	private static readonly FrameHold<DEntity, Entity> HeldFrames = new();
 
 	private static (uint Id, WorldTransform? Frame) FrameOf(Entity character, SessionIds ids)
@@ -809,14 +921,412 @@ internal static class OwnMotion
 		}
 		var parent = Parent(character, motionParent: false);
 		if (parent != null && (EngineCodec.IsDead(parent) || !parent.Data.Has<DynamicTag>())) parent = null;
-		lock (HeldFrames) parent = HeldFrames.Choose(character.DEntity, parent, e => !EngineCodec.IsDead(e));
+		if (RefModel) parent = ReferenceFrame(character, ShipUnderfoot(character), ids);
+		else lock (HeldFrames) parent = HeldFrames.Choose(character.DEntity, parent, e => !EngineCodec.IsDead(e));
 		// Nothing under the feet and none held (out of a seat, flying near a ship): Keen's MotionParent while it moves,
-		// as before.
-		if (parent == null && Parent(character) is { } keen && !EngineCodec.IsDead(keen) && keen.Data.TryGet<RigidBodyData>(out var kb)
+		// as before; with the reference model a ship only (Parent names what is underfoot first, which ShipUnderfoot may
+		// have left out).
+		if (parent == null && Parent(character) is { } keen && !EngineCodec.IsDead(keen) && (!RefModel || IsShip(keen)) && keen.Data.TryGet<RigidBodyData>(out var kb)
 			&& (kb.LinearVelocity.LengthSquared() >= 0.0025f || kb.AngularVelocity.LengthSquared() >= 1e-4f))
 			parent = keen;
 		if (parent == null || !ids.TryGet(parent, out uint id)) return (0, null);
 		return (id, parent.Data.GetWorldTransform());
+	}
+
+	// The reference model (the same rule on both sides): a ship stays the frame while the character is inside its box or
+	// the margin around it (10 m + 1 s of the ship's flight: 0.28 m per km/h of its speed), instead of for 60 ticks;
+	// switching the dampers off in the margin lets it go, as do feet on fixed ground (OnFixedGround). With no ship held and
+	// nothing underfoot, a moving ship whose box the character is in becomes the frame. The margin only lets a ship go,
+	// never takes one. Only a ship underfoot counts (ShipUnderfoot).
+	private static Entity? ReferenceFrame(Entity character, Entity? support, SessionIds ids)
+	{
+		// The dampers switched off this tick (on the tick before). Both sides see a switch at the same input.
+		bool dampersOn = DampersOn(character);
+		var switchKey = (ids.IsServer, character.DEntity);
+		bool switchedOff = DampersWereOn.TryGetValue(switchKey, out bool wereOn) && wereOn && !dampersOn;
+		DampersWereOn[switchKey] = dampersOn;
+		Entity? held;
+		lock (HeldFrames)
+		{
+			held = HeldFrames.Peek(character.DEntity);
+			if (held != null && EngineCodec.IsDead(held))
+			{
+				HeldFrames.Forget(character.DEntity);
+				held = null;
+			}
+		}
+		if (support != null)
+		{
+			lock (HeldFrames) HeldFrames.Set(character.DEntity, support);
+			return support;
+		}
+		var at = character.Data.GetWorldTransform().Position;
+		bool ground = OnFixedGround(character);
+		if (held != null)
+		{
+			var zone = ground ? ShipZone.Outside : ZoneOf(held, at);
+			if (zone == ShipZone.Box)
+			{
+				EndExitWait(ids.IsServer, character.DEntity);
+				return held;
+			}
+			// The way out: switching the dampers off in the margin (outside the box) lets the ship go, as leaving the margin
+			// does (a ship someone else flies away). Only the switch, not dampers that are off: drifting over the box's edge with
+			// them off would flip the frame at each crossing. Inside the box nothing lets it go. The exit waits while the
+			// character, here or in the player's picture, is still within the ship as it really is (moved into that picture it
+			// would go into the hull): the server judges when, this game takes it from the ack (AdoptServerExit). Dampers on
+			// again or back in the box call it off.
+			if (zone == ShipZone.Margin)
+			{
+				bool waiting;
+				if (ids.IsServer)
+				{
+					if (switchedOff) ServerExitWaits.Add(character.DEntity);
+					else if (dampersOn) ServerExitWaits.Remove(character.DEntity);
+					waiting = ServerExitWaits.Contains(character.DEntity);
+				}
+				else
+				{
+					if (switchedOff)
+					{
+						_exitFromSeq = _seq + 1;
+						_exitUntilSeq = uint.MaxValue;
+					}
+					else if (dampersOn && _exitUntilSeq == uint.MaxValue) _exitUntilSeq = _seq + 1;
+					waiting = _exitFromSeq != 0 && _exitUntilSeq == uint.MaxValue;
+				}
+				if (!waiting || !ids.IsServer || ExitWaitsForPicture(character, held, at)) return held;
+				ServerExitWaits.Remove(character.DEntity);
+			}
+			else EndExitWait(ids.IsServer, character.DEntity);
+			lock (HeldFrames) HeldFrames.Forget(character.DEntity);
+			if (!ids.IsServer) _clientDropSeq = _seq + 1;
+			else
+			{
+				_shiftShip = held;
+				_shiftEnter = false;
+			}
+		}
+		// Coming into a box is the server's to judge (this game takes it from the server's ack, AdoptServerFrame): the box as
+		// the player's game showed it (its picture _pictureLag seconds behind), or the box where the ship really is, a little
+		// wider at speed (in front of a fast ship the real one comes first: an invisible wall before the hull the player
+		// sees). Not in the tick a ship was let go, nor on fixed ground.
+		Entity? ship = ids.IsServer && held == null && !ground ? BoxAround(ids.Session, at, _pictureLag) ?? BoxAround(ids.Session, at, 0, character) : null;
+		if (ship != null)
+		{
+			lock (HeldFrames) HeldFrames.Set(character.DEntity, ship);
+			_shiftShip = ship;
+			_shiftEnter = true;
+			return ship;
+		}
+		return null;
+	}
+
+	// Reference model (both sides alike): dampers that are on brake against the frame, the ship while it is the frame, space
+	// otherwise. The game keeps the target of relative dampers (RelativeDampeningData.Target) on the server only, so a
+	// player's game braked against space while the server braked against the ship (5-9 m/s apart in a flying ship). Each
+	// side sets the target from its own frame each tick; dampers off lose it.
+	private static void BrakeAgainstFrame(Entity character, uint frameId, SessionIds ids)
+	{
+		Entity? ship = DampersOn(character) && frameId != 0 && ids.TryGet(frameId, out Entity frame) && !EngineCodec.IsDead(frame) ? frame : null;
+		bool held = character.Data.TryGet<RelativeDampeningData>(out var relative);
+		if (ship == null)
+		{
+			if (held) character.Data.TryRemove<RelativeDampeningData>();
+		}
+		else if (!held || !relative.Target.Equals(ship.DEntity))
+			character.Data.Set(new RelativeDampeningData { Target = ship.DEntity });
+	}
+
+	private static readonly ConcurrentDictionary<(bool Server, DEntity Character), bool> DampersWereOn = new();
+
+	// The dampers are on in the game's own words (DampeningData, or this game's marker for relative ones), never the target
+	// set above: that alone made the game read dampers as relative that were off.
+	private static bool DampersOn(Entity character) => character.Data.Has<DampeningData>() || character.Data.Has<RelativeDampeningClientData>();
+
+	// Reference model, this game: its copy of a ship is a playout delay behind (about 4 m at 100 km/h), so coming into a box
+	// is the server's to judge. This game takes the ship when an ack names it after acks naming space, for an input after it
+	// last let a ship go, while the character is within the ship's margin here.
+	private static uint _serverParentWas, _clientDropSeq;
+
+	private static void AdoptServerFrame(Entity own, in OwnPose ack, SessionIds ids)
+	{
+		uint was = _serverParentWas;
+		_serverParentWas = ack.Parent;
+		if (ack.Parent == 0 || was != 0 || ack.Seq < _clientDropSeq || OnFixedGround(own)) return;
+		lock (HeldFrames)
+		{
+			if (HeldFrames.Peek(own.DEntity) != null) return;
+		}
+		if (!ids.TryGet(ack.Parent, out Entity ship) || EngineCodec.IsDead(ship) || !ship.Data.Has<DynamicTag>()) return;
+		if (ZoneOf(ship, own.Data.GetWorldTransform().Position) == ShipZone.Outside) return;
+		lock (HeldFrames) HeldFrames.Set(own.DEntity, ship);
+		GameLog.Instance.Info($"own motion: frame (this game): grid {ack.Parent} taken from the server's ack for input {ack.Seq} (it came into the box there)");
+	}
+
+	private static bool IsShip(Entity e) => e.TryGet<Keen.Game2.Simulation.WorldObjects.CubeGrids.CubeGridComponent>() != null;
+
+	// Reference model (both sides alike): only a ship underfoot becomes the frame, not another character or a loose item (a
+	// character as the frame moves with that character, not with the ship both stand in: pressing against another player
+	// in a flying ship snapped the character back and forth).
+	private static Entity? ShipUnderfoot(Entity character)
+	{
+		if (!character.Data.TryGet<CharacterSupportData>(out var support) || support.CharacterContacts.Count == 0) return null;
+		foreach (var contact in support.CharacterContacts)
+		{
+			if (!contact.IsSupportContact || Entity.TryGetFromDataEntity(new DEntityContext(character.Scene, contact.Entity)) is not { } touched) continue;
+			for (int depth = 0; touched.TryGet<HierarchyComponent>()?.Parent is { } up && depth < 16; depth++) touched = up;
+			if (!EngineCodec.IsDead(touched) && touched.Data.Has<DynamicTag>() && IsShip(touched)) return touched;
+		}
+		return null;
+	}
+
+	// Reference model (both sides alike): feet on fixed ground (a planet, an asteroid, a station: a body without DynamicTag)
+	// mean space, as before the reference model, even inside a ship's box (under a landed ship, beside a docked one): such a
+	// ship that set off kept the character in its frame until it left the margin. A ship underfoot comes first.
+	private static bool OnFixedGround(Entity character)
+	{
+		if (!character.Data.TryGet<CharacterSupportData>(out var support)) return false;
+		foreach (var contact in support.CharacterContacts)
+		{
+			if (!contact.IsSupportContact || Entity.TryGetFromDataEntity(new DEntityContext(character.Scene, contact.Entity)) is not { } touched) continue;
+			for (int depth = 0; touched.TryGet<HierarchyComponent>()?.Parent is { } up && depth < 16; depth++) touched = up;
+			if (!EngineCodec.IsDead(touched) && !touched.Data.Has<DynamicTag>()) return true;
+		}
+		return false;
+	}
+
+	private enum ShipZone { Outside, Margin, Box }
+
+	private static ShipZone ZoneOf(Entity ship, Vector3D at)
+	{
+		if (BoundingBoxData.TryGetWorldOriented(ship.Data) is not { } box) return ShipZone.Outside;
+		if (box.Contains(in at)) return ShipZone.Box;
+		float speed = ship.Data.TryGet<RigidBodyData>(out var body) ? body.LinearVelocity.Length() : 0f;
+		return box.Inflate(10.0 + 1.0 * speed).Contains(in at) ? ShipZone.Margin : ShipZone.Outside;
+	}
+
+	// The moving (dynamic) top-level grid whose box holds the point; of several, the one with the most blocks (the ship,
+	// not a small one parked in its hangar), alike on both sides. <paramref name="lag"/>: each box as the player's game
+	// showed it that many seconds ago (0: as it is now); <paramref name="body"/>: each box as it is now, a little wider at
+	// speed (ShipReach), against that character's whole body (BodyPoints).
+	// 0.18.6 queried every grid of the world twice per player and input tick (jetpacking off a ship): with a world full of
+	// wrecks and bases that was most of the server's send job (DispatchDataToRemote 21 s per 30 s). The moving top-level
+	// grids are listed again every MovingGridsMs; a ship that started moving since then is found that much later.
+	private const long MovingGridsMs = 250;
+	private static readonly List<Entity> _movingGrids = new();
+	private static Session? _movingGridsSession;
+	private static long _movingGridsAt = long.MinValue / 2;
+
+	private static List<Entity> MovingGrids(Session session)
+	{
+		long now = MpClock.NowMs();
+		if (ReferenceEquals(session, _movingGridsSession) && now - _movingGridsAt < MovingGridsMs) return _movingGrids;
+		_movingGridsSession = session;
+		_movingGridsAt = now;
+		_movingGrids.Clear();
+		foreach (Entity grid in session.GetEntitiesOfType<Keen.Game2.Simulation.WorldObjects.CubeGrids.CubeGridComponent>())
+			if (!EngineCodec.IsDead(grid) && grid.Data.Has<DynamicTag>() && grid.TryGet<HierarchyComponent>()?.Parent == null) _movingGrids.Add(grid);
+		return _movingGrids;
+	}
+
+	private static Entity? BoxAround(Session session, Vector3D at, float lag = 0, Entity? body = null)
+	{
+		Entity? best = null;
+		int most = -1;
+		bool picture = lag > 0 && lag <= MaxPictureLagS;
+		var points = body != null ? BodyPoints(body, at) : null;
+		foreach (Entity grid in MovingGrids(session))
+		{
+			if (EngineCodec.IsDead(grid) || !grid.Data.Has<DynamicTag>() || grid.TryGet<HierarchyComponent>()?.Parent != null) continue;
+			if (BoundingBoxData.TryGetWorldOriented(grid.Data) is not { } box) continue;
+			bool inside = false;
+			if (points != null)
+			{
+				var wide = box.Inflate(ShipReach(grid));
+				foreach (var p in points)
+					if (wide.Contains(in p)) { inside = true; break; }
+			}
+			else
+			{
+				var point = picture ? (grid.Data.GetWorldTransform() * WorldTransform.GetRelativeTransform(new WorldTransform(at), RewoundFrame(grid, lag))).Position : at;
+				inside = box.Contains(in point);
+			}
+			if (!inside) continue;
+			int blocks = grid.TryGet<Keen.Game2.Simulation.WorldObjects.CubeGrids.CubeGridComponent>() is { } cube ? cube.CubeBlockStorage.CubeBlockCount : 0;
+			if (blocks > most)
+			{
+				best = grid;
+				most = blocks;
+			}
+		}
+		return best;
+	}
+
+	// The player's game shows a moving ship a playback behind the server (0.15-0.23 s) and switches the frame there, so its
+	// character stepped by the ship's flight in that time at every switch (5.5-6 m at 100 km/h). The server moves its own
+	// character as the player's picture has it instead: coming into a box, to the place the player had in the ship it saw;
+	// leaving, to where the player saw the ship. The player's game makes no step; others see the character move once by
+	// that flight. Not for a picture over half a second old, not on leaving if that put the character inside the box, and
+	// not for less than a centimetre (a ship at rest).
+	private const float MaxPictureLagS = 0.5f;
+
+	// The player's game is one tick further than the picture time it sends (measured at each switch).
+	private const double ShownLagExtraMs = 1000.0 / 60;
+
+	// The lag of the player's picture for an input it sent (NaN: no picture time for it, or none from the server yet).
+	private static double ShownLagMs(Player player, uint seq)
+	{
+		long shown = 0;
+		lock (player.Gate)
+		{
+			int k = (int)(seq % (uint)player.ShownSeq.Length);
+			if (player.ShownSeq[k] == seq) shown = player.ShownAt[k];
+		}
+		long serverNow = global::Y51_SE2Online.Engine.CorpseMotion.LatestServerTime.Ticks;
+		return shown == 0 || serverNow == 0 ? double.NaN : (serverNow - shown) / (double)TimeSpan.TicksPerMillisecond;
+	}
+
+	// A ship as it was <paramref name="lag"/> seconds ago: rewound with its velocity and spin about its centre of mass (as
+	// MotionSmoothing carries a sample forward).
+	private static WorldTransform RewoundFrame(Entity ship, float lag)
+	{
+		var now = ship.Data.GetWorldTransform();
+		if (!ship.Data.TryGet<RigidBodyData>(out var body)) return now;
+		var com = ship.Data.TryGet<RigidBodyMassProperties>(out var mass) ? (Vector3D)mass.CenterOfMass : Vector3D.Zero;
+		var centre = WorldTransform.Transform(in com, in now) - (Vector3D)(body.LinearVelocity * lag);
+		var shown = now;
+		float spin = body.AngularVelocity.Length();
+		if (spin > 1e-4f) shown.Orientation = Quaternion.Normalize(Quaternion.CreateFromAxisAngle(body.AngularVelocity / spin, -spin * lag) * now.Orientation);
+		shown.Position = centre - WorldTransform.TransformDirection(com, shown);
+		return shown;
+	}
+
+	private static void ShiftToPicture(Entity character, Entity ship, bool enter, float lag)
+	{
+		if (lag <= 0 || lag > MaxPictureLagS || EngineCodec.IsDead(ship)) return;
+		var now = ship.Data.GetWorldTransform();
+		var shown = RewoundFrame(ship, lag);
+		var at = character.Data.GetWorldTransform();
+		var (from, to) = enter ? (shown, now) : (now, shown);
+		var put = to * WorldTransform.GetRelativeTransform(at, from);
+		if ((put.Position - at.Position).LengthSquared() < 1e-4 || !enter && ZoneOf(ship, put.Position) == ShipZone.Box) return;
+		// The picture time is the player's word: coming in, the move must not carry the body through the ship's hull.
+		if (enter && !PathClear(character, ship, at, put.Position)) return;
+		character.Data.TryGet<RigidBodyData>(out var body);
+		var v = WorldTransform.TransformDirection(WorldTransform.TransformDirectionInv(body.LinearVelocity, from), to);
+		var w = WorldTransform.TransformDirection(WorldTransform.TransformDirectionInv(body.AngularVelocity, from), to);
+		character.Data.SetWorldTransform(put);
+		character.Data.Set(new RigidBodyData(v, w));
+		if (!SoftSyncOff && character.Data.TryGet<SoftTransform>(out var soft))
+		{
+			soft.Value = put;
+			character.Data.Set(soft);
+		}
+		GameLog.Instance.Info(FormattableString.Invariant($"own motion: frame (server): moved the character {(put.Position - at.Position).Length():0.00} m to the player's picture ({lag * 1000:0} ms behind; it {(enter ? "came into a ship's box" : "left a ship")})"));
+	}
+
+	private static readonly double[] PathHeights = { 0.3, 1.5 };
+
+	private static bool PathClear(Entity character, Entity ship, WorldTransform at, Vector3D to)
+	{
+		var physics = character.GetSession<IPhysics>();
+		var scene = character.Scene;
+		if (physics == null || scene == null) return false;
+		var up = (Vector3D)at.Orientation.GetUp();
+		foreach (double h in PathHeights)
+		{
+			using Keen.VRage.Library.Memory.Buffer<SweepQueryHit> hits = default;
+			using var ray = Keen.VRage.Core.Game.GameSystems.Queries.RayCastArgs.CreateFromTo(at.Position + up * h, to + up * h);
+			physics.CastRay(hits, in ray, CollisionPreset.Default);
+			foreach (var hit in hits)
+				if (Entity.TryGetFromDataEntity((Scene: scene, Entity: hit.Body)) is { } body && body.GetTopLevelParent() == ship) return false;
+		}
+		return true;
+	}
+
+	// How much wider than its box a ship as it really is takes a character in, tested against the character's whole body
+	// (BodyPoints): nothing at rest; at speed half a metre and two ticks of its flight, at most 3 m (a ship ramming a
+	// character at 100 km/h moves 0.46 m a tick: its hull met the body before the point at the feet came in, and the
+	// server's physics gave the character the ship's speed while the player's game still braked against space). The exit
+	// waits until the body is out of that and ExitRoom more.
+	private const double ReachBodyM = 0.5, ReachTicksS = 2.0 / 60, MaxReachM = 3.0, ExitRoom = 0.25;
+
+	private static double ShipReach(Entity ship)
+	{
+		if (!ship.Data.TryGet<RigidBodyData>(out var body)) return 0.0;
+		double speed = body.LinearVelocity.Length();
+		return speed < 0.05 ? 0.0 : Math.Min(MaxReachM, ReachBodyM + ReachTicksS * speed);
+	}
+
+	// A character's body as points: the corners of its own box, and its position (the point at its feet).
+	private static Vector3D[] BodyPoints(Entity character, Vector3D at)
+	{
+		if (!character.Data.TryGet<BoundingBoxData>(out var data)) return new[] { at };
+		var box = data.BoundingBox;
+		var wt = character.Data.GetWorldTransform();
+		var centre = (Vector3D)box.Center;
+		var half = box.HalfExtents;
+		var points = new Vector3D[9];
+		for (int i = 0; i < 8; i++)
+		{
+			var corner = centre + new Vector3D((i & 1) != 0 ? half.X : -half.X, (i & 2) != 0 ? half.Y : -half.Y, (i & 4) != 0 ? half.Z : -half.Z);
+			points[i] = WorldTransform.Transform(in corner, in wt);
+		}
+		points[8] = at;
+		return points;
+	}
+
+	// Server: characters whose dampers asked for the exit in the margin, while it waits (ReferenceFrame).
+	private static readonly HashSet<DEntity> ServerExitWaits = new();
+
+	private static void EndExitWait(bool server, DEntity character)
+	{
+		if (server) ServerExitWaits.Remove(character);
+		else
+		{
+			_exitFromSeq = 0;
+			_exitUntilSeq = 0;
+		}
+	}
+
+	// Server: whether the character, here or as the player's game shows it (moved into that picture, as ShiftToPicture would
+	// on the exit), is still within the ship as it really is, with the reach and ExitRoom: any part of its body (BodyPoints),
+	// as coming in is judged.
+	private static bool ExitWaitsForPicture(Entity character, Entity ship, Vector3D at)
+	{
+		if (BoundingBoxData.TryGetWorldOriented(ship.Data) is not { } box) return false;
+		var room = box.Inflate(ShipReach(ship) + ExitRoom);
+		var points = BodyPoints(character, at);
+		foreach (var p in points)
+			if (room.Contains(in p)) return true;
+		float lag = _pictureLag;
+		if (lag <= 0 || lag > MaxPictureLagS) return false;
+		var real = ship.Data.GetWorldTransform();
+		var picture = RewoundFrame(ship, lag);
+		foreach (var p in points)
+		{
+			var shown = (picture * WorldTransform.GetRelativeTransform(new WorldTransform(p), real)).Position;
+			if (room.Contains(in shown)) return true;
+		}
+		return false;
+	}
+
+	// This game: the exit its dampers asked for in the margin goes when the server lets the ship go (an ack for an input from
+	// the switch on, before dampers on called it off, names space), while this game still holds the ship.
+	private static uint _exitFromSeq, _exitUntilSeq;
+
+	private static void AdoptServerExit(Entity own, in OwnPose ack)
+	{
+		if (_exitFromSeq == 0 || ack.Parent != 0 || ack.Seq < _exitFromSeq || ack.Seq >= _exitUntilSeq) return;
+		Entity? ship;
+		lock (HeldFrames) ship = HeldFrames.Peek(own.DEntity);
+		_exitFromSeq = 0;
+		_exitUntilSeq = 0;
+		if (ship == null) return;
+		lock (HeldFrames) HeldFrames.Forget(own.DEntity);
+		_clientDropSeq = _seq + 1;
+		GameLog.Instance.Info($"own motion: frame (this game): space taken from the server's ack for input {ack.Seq} (it let the ship go there: dampers switched off in the margin)");
 	}
 
 	private static WorldTransform ToWorld(in OwnPose pose, SessionIds ids, out Entity? parent)
@@ -842,14 +1352,24 @@ internal static class OwnMotion
 
 		// Server thread only.
 		public Entity? Character;
+		// The movement state after the last input applied, and the server tick the game switched between jetpack and
+		// ground itself since then (outside the inputs): the same key press may still be on its way in the inputs.
+		public byte StateAfter;
+		public bool StateKnown;
+		public long OutsideJetpackTick = long.MinValue / 2;
 		public bool Held, Driving, Sprint, Boost, BoostHeld, Holding, ResyncHeld;
 		public int HeldTicks;
 		public Frozen? Frozen;
+		// The moving ship whose seat the character sits in: its frame when it stands up (Resync).
+		public Entity? SeatGrid;
 		public byte Expected;
 		public uint AppliedSeq;
 		public long Resyncs, LogMs, ResyncMs, RealMs, RealSeen, HeldSinceMs;
 		public int DepthPeak, SkipsToAsk;
 		public readonly SkipAsker Asker = new();
+		// The picture time (the server time its game showed, 100 ns ticks) each recent input was worked out with (under Gate).
+		public readonly uint[] ShownSeq = new uint[64];
+		public readonly long[] ShownAt = new long[64];
 	}
 
 	private static readonly bool DrainOff = System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "drain:off");
@@ -895,8 +1415,38 @@ internal static class OwnMotion
 			player.LastInputMs = now;
 			player.Toggles |= inputs.Toggles;
 			player.Paced |= inputs.Paced && !TickPaceOff;
+			if (inputs.ShownAt != 0)
+			{
+				int k = (int)(inputs.Newest % (uint)player.ShownSeq.Length);
+				player.ShownSeq[k] = inputs.Newest;
+				player.ShownAt[k] = inputs.ShownAt;
+			}
 			for (int i = inputs.NewestFirst.Length - 1; i >= 0; i--) player.Inputs.Offer(inputs.Newest - (uint)i, inputs.NewestFirst[i]);
 		}
+	}
+
+	// A player's character stays in the world while its player is away, moved by the game alone; its frame waits with it.
+	// Back in it, the player starts in that frame without the resync hold (held in space, a body floating in a flying ship
+	// was left behind while the ship flew on).
+	private static readonly Dictionary<DEntity, Entity> LeftBodies = new();
+
+	private static void KeepLeftBodies(HashSet<DEntity> keepFrames)
+	{
+		if (LeftBodies.Count == 0) return;
+		List<DEntity>? gone = null;
+		foreach (var pair in LeftBodies)
+		{
+			if (!Alive(pair.Value)) (gone ??= new List<DEntity>()).Add(pair.Key);
+			else keepFrames.Add(pair.Key);
+		}
+		if (gone != null) foreach (var key in gone) LeftBodies.Remove(key);
+	}
+
+	private static Entity? HeldFrameOf(Entity character)
+	{
+		Entity? frame;
+		lock (HeldFrames) frame = HeldFrames.Peek(character.DEntity);
+		return frame != null && !EngineCodec.IsDead(frame) && frame.Data.Has<DynamicTag>() ? frame : null;
 	}
 
 	/// <summary>Server thread, after each update: answers the input the last tick applied and applies the next one.</summary>
@@ -910,6 +1460,7 @@ internal static class OwnMotion
 		// at speed).
 		bool catchingUp = stamp - _lastServerTick < System.Diagnostics.Stopwatch.Frequency * CatchUpMs / 1000;
 		_lastServerTick = stamp;
+		_serverTick++;
 		if (MotionTrace.Recording)
 		{
 			_serverTicksSecond++;
@@ -924,6 +1475,9 @@ internal static class OwnMotion
 		var teleported = new HashSet<Entity>();
 		while (TeleportedQueue.TryDequeue(out var entity)) teleported.Add(entity);
 		var driven = new HashSet<DEntity>();
+		// Held frames kept at the end of this tick: every driven character, and one that just left a seat, whose ship was put
+		// in HeldFrames for its resync (it is not driven until its first input; KeepOnly(driven) dropped that ship at once).
+		var keepFrames = new HashSet<DEntity>();
 		var toggles = new HashSet<DEntity>();
 		var online = new HashSet<ushort>();
 		foreach (var (clientId, character) in players)
@@ -936,24 +1490,34 @@ internal static class OwnMotion
 				player.Driving = false;
 				continue;
 			}
+			// Not driven for a moment (its game still loads after a join, its inputs pause), it keeps its frame: a frame changes
+			// only on events, never because nobody drives the character for a while.
+			if (RefModel) keepFrames.Add(character.DEntity);
 			if (!ReferenceEquals(player.Character, character))
 			{
 				player.Character = character;
 				player.Held = false;
 				player.Driving = false;
-				Resync(host, clientId, player, character, ids, now, "a new body");
+				player.SeatGrid = null;
+				// Back in a body that waited in the world, it starts in the frame it waited in (in the margin too, where it could
+				// not enter), and it is not held: its game loads the world and its first input never came within the hold.
+				bool waited = LeftBodies.Remove(character.DEntity);
+				Resync(host, clientId, player, character, ids, now, "a new body", keepFrame: RefModel, hold: !waited);
 				continue;
 			}
 			if (Seated(character))
 			{
 				if (player.Driving) StopDriving(player, character);
 				player.Held = true;
+				player.SeatGrid = SeatGridOf(character) ?? player.SeatGrid;
 				continue;
 			}
 			if (player.Held)
 			{
 				player.Held = false;
-				Resync(host, clientId, player, character, ids, now, "left a seat");
+				Resync(host, clientId, player, character, ids, now, "left a seat", player.SeatGrid);
+				player.SeatGrid = null;
+				keepFrames.Add(character.DEntity);
 				continue;
 			}
 			if (teleported.Contains(character))
@@ -987,7 +1551,9 @@ internal static class OwnMotion
 			}
 			if (player.AppliedSeq != 0)
 			{
-				var pose = PoseOf(character, player.AppliedSeq, player.Epoch, ids, player.Toggles);
+				// How far behind the player's picture was for this input: a frame switch now moves the character as it saw it.
+				double lagMs = RefModel ? ShownLagMs(player, player.AppliedSeq) : double.NaN;
+				var pose = PoseOf(character, player.AppliedSeq, player.Epoch, ids, player.Toggles, double.IsNaN(lagMs) ? 0f : (float)((lagMs + ShownLagExtraMs) / 1000.0));
 				if (pose.State is byte after && OwnState.ForcedBy(player.Expected, after, player.BoostHeld)) pose = pose with { State = (byte)(after | OwnState.Forced) };
 				// Skips ride one per ack; a lost ack loses its skip, and the queue asks again later.
 				if (player.SkipsToAsk > 0 && pose.State is byte asked)
@@ -1004,7 +1570,7 @@ internal static class OwnMotion
 				lock (player.Gate) waiting = !player.Inputs.HasNext;
 				if (waiting && now - player.HeldSinceMs < ResyncHoldMs)
 				{
-					Hold(character);
+					Hold(character, player.Frozen);
 					driven.Add(character.DEntity);
 					if (player.Toggles) toggles.Add(character.DEntity);
 					continue;
@@ -1016,8 +1582,9 @@ internal static class OwnMotion
 			if (catchingUp) WaitForInput(player, now);
 			if (player.Driving && ShouldHold(player, catchingUp, now))
 			{
-				player.Frozen ??= Freeze(character);
-				Hold(character);
+				player.Frozen ??= Freeze(character, HeldFrameOf(character));
+				// Held in its frame, with the ship's motion at its point (as the resync hold), not at rest in space.
+				Hold(character, player.Frozen);
 				driven.Add(character.DEntity);
 				if (player.Toggles) toggles.Add(character.DEntity);
 				continue;
@@ -1053,7 +1620,10 @@ internal static class OwnMotion
 				lock (player.Gate) player.Inputs.Reset();
 				continue;
 			}
+			NoteOutsideJetpack(player, character);
 			Apply(player, character, take.Input);
+			player.StateAfter = OwnStatePrediction.Pack(character);
+			player.StateKnown = true;
 			player.AppliedSeq = take.Ack;
 			lock (player.Gate)
 			{
@@ -1075,11 +1645,46 @@ internal static class OwnMotion
 			}
 		}
 		foreach (var gone in Players.Keys)
-			if (!online.Contains(gone)) Players.TryRemove(gone, out _);
+		{
+			if (online.Contains(gone) || !Players.TryRemove(gone, out var leftPlayer) || leftPlayer.Character is not { } leftBody) continue;
+			// The body of a player who left waits in the world; its frame (if it has one) waits with it. Not tied to the
+			// player's reference model flag: that goes off a moment before the player is gone.
+			if (Alive(leftBody)) LeftBodies[leftBody.DEntity] = leftBody;
+		}
+		KeepLeftBodies(keepFrames);
 		// Held frames of players who left (or stopped being driven) would keep their ships' entities.
-		lock (HeldFrames) HeldFrames.KeepOnly(driven);
+		keepFrames.UnionWith(driven);
+		lock (HeldFrames) HeldFrames.KeepOnly(keepFrames);
 		_drivenServer = driven;
 		_togglesServer = toggles;
+	}
+
+	// In gravity the server's game switches the jetpack on by itself as the player presses the key (the character leaves
+	// the ground: CharacterMovementServerComponent.OnExitGravityAndSurface, a call of its own past the toggle gate), and
+	// the same press arriving in the inputs a few ticks later switched it straight back off. A switch between jetpack and
+	// ground the game made since the last input, up to SamePressTicks before the input's jetpack toggle, is that press:
+	// the input's toggle is left out.
+	private const int SamePressTicks = 12;
+	private static long _samePressDropped;
+
+	private static void NoteOutsideJetpack(Player player, Entity character)
+	{
+		if (!player.StateKnown) return;
+		var was = (CharacterMovementState)OwnState.Movement(player.StateAfter);
+		var now = (CharacterMovementState)OwnState.Movement(OwnStatePrediction.Pack(character));
+		if (was != now && (was is CharacterMovementState.Ground or CharacterMovementState.Jetpack) && (now is CharacterMovementState.Ground or CharacterMovementState.Jetpack))
+			player.OutsideJetpackTick = _serverTick;
+	}
+
+	private static OwnToggles SamePress(Player player, OwnToggles toggles)
+	{
+		long since = _serverTick - player.OutsideJetpackTick;
+		if ((toggles & OwnToggles.Jetpack) == 0 || since > SamePressTicks) return toggles;
+		player.OutsideJetpackTick = long.MinValue / 2;
+		long n = ++_samePressDropped;
+		if (n <= 20 || n % 100 == 0)
+			GameLog.Instance.Info($"own motion: jetpack: the game switched it itself {since} ticks before this input's toggle; the same press, the input's toggle left out ({n} so far)");
+		return toggles & ~OwnToggles.Jetpack;
 	}
 
 	// What Keen's own server does with a client's ControlData and its jump/sprint/boost requests, for this tick's input.
@@ -1089,12 +1694,13 @@ internal static class OwnMotion
 		var rotation = new Vector3(input.Rotation.X, input.Rotation.Y, input.Rotation.Z);
 		character.Data.Set(new ControlData { Movement = movement, Rotation = rotation });
 		character.Data.Set(new AngularControlData { TargetAngularVelocity = rotation });
+		var toggles = SamePress(player, input.Toggles);
 		if (player.Toggles)
 		{
-			player.Expected = OwnState.Expect(OwnStatePrediction.Pack(character), input.Toggles);
+			player.Expected = OwnState.Expect(OwnStatePrediction.Pack(character), toggles);
 			player.BoostHeld = input.Boost;
 		}
-		if (input.Toggles != OwnToggles.None && player.Toggles) OwnStatePrediction.ApplyServer(character, input.Toggles);
+		if (toggles != OwnToggles.None && player.Toggles) OwnStatePrediction.ApplyServer(character, toggles);
 		if (character.TryGet<CharacterMovementServerComponent>() is not { } requests) return;
 		_ourRequest = true;
 		try
@@ -1139,11 +1745,12 @@ internal static class OwnMotion
 		}
 	}
 
-	private static Frozen Freeze(Entity character)
+	// <paramref name="fallback"/>: the frame when nothing is under the feet or moves it yet (the ship of the seat just left).
+	private static Frozen Freeze(Entity character, Entity? fallback = null)
 	{
 		var at = character.Data.GetWorldTransform();
 		character.Data.TryGet<RigidBodyData>(out var body);
-		var parent = Parent(character);
+		var parent = Parent(character) ?? fallback;
 		if (parent == null || EngineCodec.IsDead(parent)) return new Frozen(null, at, body.LinearVelocity, body.AngularVelocity);
 		var frame = parent.Data.GetWorldTransform();
 		// Relative to the deck's own motion at the character's point: thawed on a deck that changed speed meanwhile (a 0.6 s
@@ -1185,12 +1792,15 @@ internal static class OwnMotion
 		if (MotionTrace.Recording) MotionTrace.Own(character, "thaw", at, Vector3.Zero);
 	}
 
-	// One tick standing still in time: no input, no momentum, and the boost charge (game time) waits too.
-	private static void Hold(Entity character)
+	// One tick standing still in time: no input, no momentum, and the boost charge (game time) waits too. Held relative to
+	// a ship (<paramref name="frozen"/> has a parent), it keeps the ship's motion at its point: still on the deck, not left
+	// behind in space while the ship flies on.
+	private static void Hold(Entity character, Frozen? frozen = null)
 	{
 		character.Data.Set(new ControlData());
 		character.Data.Set(new AngularControlData());
-		character.Data.Set(new RigidBodyData(Vector3.Zero, Vector3.Zero));
+		var deck = frozen?.Parent is { } ship && !EngineCodec.IsDead(ship) ? PointVelocity(ship, character.Data.GetWorldTransform().Position) : Vector3.Zero;
+		character.Data.Set(new RigidBodyData(deck, Vector3.Zero));
 		if (character.TryGet<ServerJetpackBoostComponent>() is { BoostState: CharacterBoostState.Charging } boost)
 		{
 			var tick = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / 60);
@@ -1215,7 +1825,7 @@ internal static class OwnMotion
 	// input is let go. -y51online:resynchold:off moves it at once.
 	private static readonly bool ResyncHoldOff = System.Linq.Enumerable.Contains(MpPlugin.LaunchArgs, MpOptions.Prefix + "resynchold:off");
 	private const long ResyncHoldMs = 750;
-	private static long _lastServerTick, _inputWaits, _inputWaitsServed;
+	private static long _lastServerTick, _serverTick, _inputWaits, _inputWaitsServed;
 
 	// A catch-up tick whose input is not here yet waits a few milliseconds for the network thread before guessing.
 	private static void WaitForInput(Player player, long now)
@@ -1241,12 +1851,23 @@ internal static class OwnMotion
 		Apply(player, character, default);
 	}
 
-	private static OwnPose PoseOf(Entity character, uint seq, ushort epoch, SessionIds ids, bool state)
+	// <paramref name="pictureLag"/>: how many seconds behind the player's game showed the world for this input; a frame
+	// switch now moves the character as that picture has it (ShiftToPicture). 0: unknown, no move.
+	private static OwnPose PoseOf(Entity character, uint seq, ushort epoch, SessionIds ids, bool state, float pictureLag = 0)
 	{
+		_pictureLag = pictureLag;
+		_shiftShip = null;
+		var (parentId, frame) = FrameOf(character, ids);
+		_pictureLag = 0;
+		if (_shiftShip is { } shiftShip)
+		{
+			_shiftShip = null;
+			ShiftToPicture(character, shiftShip, _shiftEnter, pictureLag);
+		}
 		var at = character.Data.GetWorldTransform();
 		character.Data.TryGet<RigidBodyData>(out var body);
 		Vector3 v = body.LinearVelocity, w = body.AngularVelocity;
-		var (parentId, frame) = FrameOf(character, ids);
+		if (RefModel) BrakeAgainstFrame(character, parentId, ids);
 		if (frame is { } f)
 		{
 			at = WorldTransform.GetRelativeTransform(at, f);
@@ -1259,7 +1880,13 @@ internal static class OwnMotion
 	}
 
 	/// <summary>The server's pose wins: the player's game jumps there and inputs sent before it are ignored (new epoch).</summary>
-	private static void Resync(HostSession host, ushort clientId, Player player, Entity character, SessionIds ids, long now, string why)
+	// <paramref name="seatGrid"/>: out of a seat in a moving ship. The ship stays the frame, as after a step (FrameHold): the
+	// pose goes out relative to it, so the player's game puts the character on its own copy of the ship (a playout behind
+	// the server's), and the hold keeps it there. Without it the character was held still in space while the ship flew on,
+	// metres behind its seat by the first input, more with speed.
+	// <paramref name="keepFrame"/>: the frame held for the character stays (a body that waited, or one whose game loads).
+	// <paramref name="hold"/>: false for a player back in a body that waited in the world (it moves on as it did).
+	private static void Resync(HostSession host, ushort clientId, Player player, Entity character, SessionIds ids, long now, string why, Entity? seatGrid = null, bool keepFrame = false, bool hold = true)
 	{
 		ushort epoch;
 		lock (player.Gate)
@@ -1270,19 +1897,24 @@ internal static class OwnMotion
 			player.Holding = false;
 		}
 		player.SkipsToAsk = 0;
-		lock (HeldFrames) HeldFrames.Forget(character.DEntity);
+		if (seatGrid != null && EngineCodec.IsDead(seatGrid)) seatGrid = null;
+		lock (HeldFrames)
+		{
+			if (seatGrid != null) HeldFrames.Choose(character.DEntity, seatGrid, e => !EngineCodec.IsDead(e));
+			else if (!keepFrame) HeldFrames.Forget(character.DEntity);
+		}
 		player.AppliedSeq = 0;
 		player.Resyncs++;
 		player.ResyncMs = now;
 		host.SendOwnMotion(clientId, PoseOf(character, 0, epoch, ids, player.Toggles), reliable: true);
-		player.ResyncHeld = !ResyncHoldOff;
+		player.ResyncHeld = hold && !ResyncHoldOff;
 		if (player.ResyncHeld)
 		{
-			player.Frozen = Freeze(character);
+			player.Frozen = Freeze(character, seatGrid ?? HeldFrameOf(character));
 			player.HeldSinceMs = now;
-			Hold(character);
+			Hold(character, player.Frozen);
 		}
-		GameLog.Instance.Info($"own motion: ClientId {clientId}: {why}; resync (epoch {epoch})");
+		GameLog.Instance.Info($"own motion: ClientId {clientId}: {why}; resync (epoch {epoch}){(seatGrid != null ? " in its ship's frame" : "")}{(hold ? "" : ", not held (its body waited in the world)")}");
 	}
 
 	/// <summary>The rig and logs: whether the server moves a player's character from their inputs, and how its inputs fared.</summary>

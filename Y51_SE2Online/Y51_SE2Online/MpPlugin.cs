@@ -202,6 +202,7 @@ public sealed class MpPlugin : IPlugin, IDisposable
 		Optional("research, contract and progression sharing", () => ProgressionSharing.Install(_harmony));
 		Optional("motion playback", () => MotionSmoothing.Install(_harmony));
 		Optional("VSync held on", () => KeenNetcode.ForceVSync.Install(_harmony));
+		Optional("render flags reset on joined clients", () => KeenNetcode.ClientRenderFlags.Install(_harmony));
 		Optional("motion trace", () => KeenNetcode.MotionTrace.Install(_harmony));
 		Optional("flora collider recovery", () => KeenNetcode.FloraPhysicsRecovery.Install(_harmony));
 #if !PULSAR
@@ -210,11 +211,13 @@ public sealed class MpPlugin : IPlugin, IDisposable
 		Optional("paste twice probe", () => KeenNetcode.PasteTwiceProbe.Install(_harmony));
 #endif
 		Optional("fresh grids kept from trash removal", () => KeenNetcode.FreshGridGuard.Install(_harmony));
+		Optional("abandoned contracts deleted once", () => KeenNetcode.ContractDeleteGuard.Install(_harmony));
 		Optional("stuck fast travel cancelled", () => KeenNetcode.FastTravelGuard.Install(_harmony));
 		Optional("hosted worlds keep running while the host is in a menu", () => KeenNetcode.HostPauseGuard.Install(_harmony));
 		Optional("turrets look past targets their own grid blocks", () => TurretRelations.InstallRetarget(_harmony));
 		Optional("missions and contracts for players", () => ClientWorld.InstallMissions(_harmony));
 		Optional("4.0 crash guards", () => KeenGuards.Install(_harmony));
+		Optional("Havok multithreading", () => KeenNetcode.HavokMultithreading.Install(_harmony));
 		Optional("refused joins go back to the menu", () => ClientWorld.InstallJoinGuard(_harmony));
 		Optional("projection block references", () => ProjectionRefs.Install(_harmony));
 		Optional("ghost block delete ownership", () => GhostBlocks.Install(_harmony));
@@ -227,6 +230,9 @@ public sealed class MpPlugin : IPlugin, IDisposable
 		Optional("world saves survive a reference to an unsaved entity", () => KeenNetcode.SaveGuard.Install(_harmony));
 		Optional("log noise: repeated not-serializable notes", () => KeenNetcode.LogNoise.Install(_harmony));
 		Optional("SE2 Online replication engine", () => Engine.Y51Replication.Install(_harmony));
+		Optional("antenna marker sync throttle", () => KeenNetcode.AntennaMarkerThrottle.Install(_harmony));
+		Optional("log of blocks switching on and off", () => KeenNetcode.WorkingFlipLog.Install(_harmony));
+		Optional("cockpit grid status HUD throttle", () => KeenNetcode.GridStatusHudThrottle.Install(_harmony));
 		Optional("death ragdolls on joined games", () => Engine.ClientRagdolls.Install(_harmony));
 		Optional("corpses follow the server", () => Engine.CorpseMotion.Install(_harmony));
 		Optional("server sync properties reach players", () => Engine.SyncProperties.Install(_harmony));
@@ -236,6 +242,7 @@ public sealed class MpPlugin : IPlugin, IDisposable
 		Optional("leaving a joined world", () => LeaveDetect.Install(_harmony));
 		Optional("server-side access checks", () => ServerAccess.Install(_harmony));
 		Optional("admin creative tools weld without components", () => CreativeWeld.Install(_harmony));
+		Optional("integrity tool fast paths", () => KeenNetcode.IntegrityToolPerf.Install(_harmony));
 		Optional("permission checks on tools, drills, fast travel and PCU", () => PermissionHooks.Install(_harmony));
 		Optional("player grids kept from the game's own removals", () => KeenNetcode.PlayerGridGuard.Install(_harmony));
 		Optional("tool reach for remote players", () => ToolReach.Install(_harmony));
@@ -243,7 +250,9 @@ public sealed class MpPlugin : IPlugin, IDisposable
 		Optional("streaming radius", () => Streaming.Install(_harmony));
 		Optional("seat guard (sitting while seated)", () => SeatGuard.Install(_harmony));
 		Optional("control panel group names", () => NameSync.Install(_harmony));
+		Optional("control panel groups for simultaneous viewers", () => ControlPanelGroupReplication.Install(_harmony));
 		Optional("join status", () => JoinStatusUi.Install(_harmony));
+		Optional("other plugins' hotkeys wait while typing", () => TypingGuard.Install(_harmony));
 		Optional("SE2 Online loading screen", () => LoadScreenOverlay.Install(_harmony));
 		Optional("client clock", () => KeenNetcode.ClientClock.Install(_harmony));
 		Optional("own character movement", () => KeenNetcode.OwnMotion.Install(_harmony));

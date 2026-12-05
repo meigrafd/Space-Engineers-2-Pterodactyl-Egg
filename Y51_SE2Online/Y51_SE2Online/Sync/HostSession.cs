@@ -117,6 +117,8 @@ public sealed partial class HostSession : IStorySink
 
 		public long CommandsRejected;
 
+		public int MalformedUpstream;
+
 		public long InputApplied;
 
 		public long CommandsApplied;
@@ -330,8 +332,17 @@ public sealed partial class HostSession : IStorySink
 			_world.CancelCapture(peer);
 		}
 		PlayerRecord player = client.Player;
-		if (player != null && client.Status == ClientStatus.Synced) NoteSeen(PeerAlias.SteamOf(peer.Value), player.Name, player.IdentityId);
-		lock (_sync) _chatReplies.Remove(peer);
+		if (player != null)
+		{
+			if (client.Status == ClientStatus.Synced) NoteSeen(PeerAlias.SteamOf(peer.Value), player.Name, player.IdentityId);
+			_voice.Forget(player.ClientId);
+		}
+		lock (_infoAsked) _infoAsked.Remove(peer);
+		lock (_sync)
+		{
+			_chatReplies.Remove(peer);
+			_adminQueries.Remove(peer);
+		}
 		_world.ForgetStories(peer);
 		_world.PeerLeft(peer);
 		if (player != null)
@@ -400,6 +411,9 @@ public sealed partial class HostSession : IStorySink
 			case SyncMsg.Snapshot:
 				OnSnapshotRequest(peer, data);
 				break;
+			case SyncMsg.JoinQueue:
+				OnJoinQueueRequest(peer, data);
+				break;
 			case SyncMsg.EngineUp:
 				if (StatusOf(peer) == ClientStatus.Synced && EngineUpstream?.Invoke(peer, data) == false)
 					_t.Disconnect(peer, DisconnectCodes.ProtocolError, "too much engine data not yet read");
@@ -445,7 +459,7 @@ public sealed partial class HostSession : IStorySink
 				break;
 			}
 		}
-		catch (Exception ex) when (ex is ArgumentOutOfRangeException or IndexOutOfRangeException)
+		catch (Exception ex) when (ex is ArgumentOutOfRangeException or IndexOutOfRangeException or System.Text.Json.JsonException)
 		{
 			_log.Warn($"sync(host): malformed {(SyncMsg)data[0]} from {peer} ({data.Length} B); disconnecting");
 			_t.Disconnect(peer, DisconnectCodes.ProtocolError, $"malformed {(SyncMsg)data[0]}");
@@ -721,6 +735,8 @@ public sealed partial class HostSession : IStorySink
 		return false;
 	}
 
+	private const int MaxMalformedUpstream = 5;
+
 	private void HandleUpstream(PeerId peer, Channel ch, byte[] data)
 	{
 		try
@@ -730,6 +746,22 @@ public sealed partial class HostSession : IStorySink
 		catch (Exception ex) when (ex is not ArgumentOutOfRangeException and not IndexOutOfRangeException)
 		{
 			_log.WarnOnce($"host-upstream-{data[0]}", $"sync(host): handling {(SyncMsg)data[0]} from {peer} failed: {ex.GetType().Name}: {ex.Message}");
+			if (ex is ArgumentException or FormatException or System.Text.Json.JsonException)
+			{
+				bool disconnect = false;
+				lock (_sync)
+				{
+					if (_clients.TryGetValue(peer, out RemoteClient c) && ++c.MalformedUpstream >= MaxMalformedUpstream)
+					{
+						disconnect = true;
+					}
+				}
+				if (disconnect)
+				{
+					_log.Warn($"sync(host): {peer} sent {MaxMalformedUpstream} malformed upstream messages (last: {(SyncMsg)data[0]}); disconnecting");
+					_t.Disconnect(peer, DisconnectCodes.ProtocolError, $"malformed {(SyncMsg)data[0]}");
+				}
+			}
 		}
 	}
 
@@ -1458,6 +1490,19 @@ public sealed partial class HostSession : IStorySink
 		_world.SnapshotRequested(peer, clientId);
 	}
 
+	private void OnJoinQueueRequest(PeerId peer, byte[] data)
+	{
+		if (!JoinQueueMessage.IsRequest(data)) return;
+		ushort clientId;
+		lock (_sync)
+		{
+			if (!_clients.TryGetValue(peer, out RemoteClient client) || client.Status != ClientStatus.Synced || client.Player == null || client.SnapshotAsked)
+				return;
+			clientId = client.Player.ClientId;
+		}
+		_world.QueueRequested(peer, clientId);
+	}
+
 	/// <summary>The world's session snapshot for an accepted player (any thread); false if it is gone.</summary>
 	public bool SendSnapshot(PeerId peer, byte[] snapshot, Guid user)
 	{
@@ -1466,6 +1511,17 @@ public sealed partial class HostSession : IStorySink
 			if (!_clients.TryGetValue(peer, out RemoteClient client) || client.Status != ClientStatus.Synced) return false;
 			_t.Send(peer, Channel.Bulk, SnapshotMessage.Encode(snapshot, null, user));
 			client.LifecycleBytes += snapshot.Length;
+			return true;
+		}
+	}
+
+	/// <summary>Tells a waiting player their current position in the server join queue (0 = slot opened).</summary>
+	public bool SendJoinQueue(PeerId peer, int position, int total)
+	{
+		lock (_sync)
+		{
+			if (!_clients.TryGetValue(peer, out RemoteClient client) || client.Status != ClientStatus.Synced) return false;
+			_t.Send(peer, Channel.Control, JoinQueueMessage.Encode(position, total));
 			return true;
 		}
 	}

@@ -175,17 +175,35 @@ internal static class MpMenu
         else if (ulong.TryParse(listing.SteamId, out ulong id) && id != 0) Activate(Settings.JoinOptions(id, false, listing.VirtualPort));
         else JoinAddress(listing.Address);
     }
-    public static bool IsFavorite(DirectoryListing listing) { lock (Favorites) return Favorites.Contains(listing.FavoriteKey); }
+    /// <summary>A match on any key adds the listing's current keys, so the favorite follows the server across restarts.</summary>
+    public static bool IsFavorite(DirectoryListing listing)
+    {
+        var keys = listing.FavoriteKeys;
+        lock (Favorites)
+        {
+            if (!keys.Any(Favorites.Contains)) return false;
+            if (keys.Count(Favorites.Add) > 0)
+                try { SaveFavorites(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { GameLog.Instance.Warn("server browser: favorites not saved: " + ex.Message); }
+            return true;
+        }
+    }
     public static void ToggleFavorite(DirectoryListing listing)
     {
         listing.Validate();
         lock (Favorites)
         {
-            if (!Favorites.Remove(listing.FavoriteKey)) Favorites.Add(listing.FavoriteKey);
-            var tmp = FavoritesPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(Favorites));
-            File.Move(tmp, FavoritesPath, true);
+            var keys = listing.FavoriteKeys;
+            if (keys.Count(Favorites.Remove) == 0) Favorites.UnionWith(keys);
+            SaveFavorites();
         }
+    }
+
+    private static void SaveFavorites()
+    {
+        var tmp = FavoritesPath + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(Favorites));
+        File.Move(tmp, FavoritesPath, true);
     }
     public static void SaveBrowserFilters()
     {
@@ -328,6 +346,7 @@ internal static class MpMenu
         bool chat = Pressed(Settings.ChatKey, ref _chatDown), players = Pressed(Settings.PlayersKey, ref _playersDown), admin = Pressed(Settings.AdminKey, ref _adminDown), broadcast = Pressed(Settings.BroadcastKey, ref _broadcastDown);
         bool inWorld = app.Client != null && !app._isTransitioning.IsSet && shared != null;
         ChatUi.TickHud(shared, inWorld && AdminAccess.InSession);
+        ServerStatHud.Tick(app, inWorld && AdminAccess.InSession);
         AdminAccess.Tick(shared);
         BrokenMods.Tick(app, shared);
         UpdatePrompt.Tick(shared, _mainMenu != null && app.Client == null && app.Server == null && !app._isTransitioning.IsSet);
@@ -522,6 +541,7 @@ internal static class MpMenu
             var before = Settings;
             Settings = settings;
             Message = "Settings saved.";
+            KeenNetcode.HavokMultithreading.ApplySettings(settings.HavokMultithreading, settings.HavokThreads);
             if (NametagRange.Set(settings.NametagRange)) GameLog.Instance.Info($"nametags: range now {settings.NametagRange:0} m");
             if (current?.Host != true || current.Dedicated || Busy) return;
             // Restarting hosting drops every player (0.14.4 restarted on every save, which players saw as the world dying);
