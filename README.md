@@ -1,5 +1,7 @@
 # Space Engineers 2 Multiplayer Pterodactyl Egg — SE2 Online Linux Dedicated Server
 
+> **Fork:** this repository adds Pelican/Linux fixes, a safer start script and SE2 Online 0.18.14. See [FORK.md](FORK.md) (Deutsch: [FORK.de.md](FORK.de.md)).
+
 This repository provides a **Space Engineers 2 multiplayer Pterodactyl egg** and Linux dedicated-server setup using **SE2 Online**. Use it to host a multiplayer Space Engineers 2 server with Pterodactyl, Wings, Docker, SteamCMD, Pulsar, and LinuxCompat. See [README-FR.md](README-FR.md) for the French guide, or continue below for setup, Steam access, updates, ports, and limitations.
 
 The game itself is not included. SteamCMD checks/updates AppID 1133870 in the persistent Pterodactyl volume before every launch. The initial download requires network access and may require a Steam entitlement; the project's public image contains only runtime dependencies and SteamCMD. The launcher uses SteamCMD's 64-bit client in a dedicated persistent home and can recover its bootstrap packages from Steam's media mirror if the bootstrap CDN is unavailable; downloaded packages are checked against the hashes in Steam's manifest.
@@ -42,6 +44,6 @@ The first startup can take a long time: SteamCMD downloads the game, and Pulsar 
 
 This is a custom Pterodactyl egg, Docker image, and startup integration. It combines existing projects rather than reusing one complete server-management system: SE2 Online by [Yellow51](https://se2-online.yellow51.dev/), [Pulsar](https://github.com/SpaceGT/Pulsar), and [LinuxCompat](https://github.com/CometWorks/linux-compat2), plus SteamCMD and Pterodactyl. See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for included notices.
 
-Import `egg-se2online-pterodactyl.json`. GitHub Actions publishes `ghcr.io/espgcreunix/se2online-pulsar:latest` after the first push to `main`; make that GHCR package public so Pterodactyl can pull it.
+Import `egg-se2online-pterodactyl.json`. GitHub Actions publishes `ghcr.io/meigrafd/se2online-pulsar:latest` after the first push to `main`; make that GHCR package public so Pterodactyl can pull it.
 
 The image refreshes the server-side launcher from the repository's `main` branch at startup, falling back to the installed copy if GitHub is unavailable. Reimport the egg JSON in Pterodactyl to expose new Startup variables on existing servers.
