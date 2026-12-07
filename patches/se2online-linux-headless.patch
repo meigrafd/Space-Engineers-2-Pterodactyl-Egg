@@ -1,6 +1,6 @@
 diff -ruN a/Y51_SE2Online/Dedicated/DedicatedConfig.cs b/Y51_SE2Online/Dedicated/DedicatedConfig.cs
---- a/Y51_SE2Online/Dedicated/DedicatedConfig.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/Dedicated/DedicatedConfig.cs	2026-12-05 05:01:14.451443441 +0000
+--- a/Y51_SE2Online/Dedicated/DedicatedConfig.cs	2026-12-07 23:44:12.425745000 +0100
++++ b/Y51_SE2Online/Dedicated/DedicatedConfig.cs	2026-12-07 23:44:14.558018800 +0100
 @@ -24,6 +24,8 @@
      public bool? PlayMission { get; set; }
      public int SaveIntervalSeconds { get; set; } = 300;
@@ -11,8 +11,8 @@ diff -ruN a/Y51_SE2Online/Dedicated/DedicatedConfig.cs b/Y51_SE2Online/Dedicated
      public int ShutdownCountdownSeconds { get; set; } = 60;
      [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
 diff -ruN a/Y51_SE2Online/Dedicated/DockUnload.cs b/Y51_SE2Online/Dedicated/DockUnload.cs
---- a/Y51_SE2Online/Dedicated/DockUnload.cs	1970-01-01 00:00:00.000000000 +0000
-+++ b/Y51_SE2Online/Dedicated/DockUnload.cs	2026-12-05 05:01:14.451556376 +0000
+--- a/Y51_SE2Online/Dedicated/DockUnload.cs	1970-01-01 01:00:00.000000000 +0100
++++ b/Y51_SE2Online/Dedicated/DockUnload.cs	2026-12-07 23:44:14.566875700 +0100
 @@ -0,0 +1,342 @@
 +using System;
 +using System.Collections.Generic;
@@ -357,20 +357,29 @@ diff -ruN a/Y51_SE2Online/Dedicated/DockUnload.cs b/Y51_SE2Online/Dedicated/Dock
 +    }
 +}
 diff -ruN a/Y51_SE2Online/Dedicated/HeadlessEngine.cs b/Y51_SE2Online/Dedicated/HeadlessEngine.cs
---- a/Y51_SE2Online/Dedicated/HeadlessEngine.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/Dedicated/HeadlessEngine.cs	2026-12-05 05:01:14.451743074 +0000
-@@ -177,9 +177,7 @@
+--- a/Y51_SE2Online/Dedicated/HeadlessEngine.cs	2026-12-07 23:44:12.440144000 +0100
++++ b/Y51_SE2Online/Dedicated/HeadlessEngine.cs	2026-12-07 23:44:22.163232500 +0100
+@@ -177,18 +177,7 @@
          Add(engine, "Game2.Simulation", "Keen.Game2.Simulation.GameSystems.Physicss.DefaultPhysicsSettingsComponent");
          Extend(engine, "VRage.Physics", "Keen.VRage.Physics.Extensions.EngineBuilderExtensions", "AddPhysicsServer", (object)null);
          Extend(engine, "VRage.AI", "Keen.VRage.AI.Extensions.EngineBuilderExtensions", "AddAI");
--        Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinPlatformEngineComponent");
--        Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinSystemEngineComponent");
--        Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinMemoryEngineComponent");
+-        if (OperatingSystem.IsLinux())
+-        {
+-            // LinuxCompat (loaded by the Linux runner) replaces the Win32 platform; WinPlatform only holds Windows profile optimization.
+-            Add(engine, "LinuxCompat", "ClientPlugin.Platform.LinuxSystemEngineComponent");
+-            Add(engine, "LinuxCompat", "ClientPlugin.Platform.LinuxMemoryEngineComponent");
+-        }
+-        else
+-        {
+-            Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinPlatformEngineComponent");
+-            Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinSystemEngineComponent");
+-            Add(engine, "VRage.Platform.Windows", "Keen.VRage.Platform.Windows.EngineComponents.WinMemoryEngineComponent");
+-        }
 +        AddHeadlessPlatform(engine);
          engine.Add<WallTimeProviderComponent>(__instance.ApplicationLoop);
          string maxPlayers = args.FirstOrDefault(a => a.StartsWith("-maxPlayers:", StringComparison.Ordinal));
          if (maxPlayers != null && int.TryParse(maxPlayers.Substring("-maxPlayers:".Length), out int max) && max >= 1)
-@@ -348,6 +346,33 @@
+@@ -357,6 +346,33 @@
              || name.EndsWith("GameRenderComponent", StringComparison.Ordinal);
      }
  
@@ -405,8 +414,8 @@ diff -ruN a/Y51_SE2Online/Dedicated/HeadlessEngine.cs b/Y51_SE2Online/Dedicated/
  
      private static void Add(EngineBuilder engine, string assembly, string name) =>
 diff -ruN a/Y51_SE2Online/Engine/OwnStories.cs b/Y51_SE2Online/Engine/OwnStories.cs
---- a/Y51_SE2Online/Engine/OwnStories.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/Engine/OwnStories.cs	2026-12-05 05:01:14.451892920 +0000
+--- a/Y51_SE2Online/Engine/OwnStories.cs	2026-12-07 23:44:13.183361400 +0100
++++ b/Y51_SE2Online/Engine/OwnStories.cs	2026-12-07 23:44:14.583149500 +0100
 @@ -4,6 +4,7 @@
  using System.Linq;
  using System.Reflection;
@@ -490,8 +499,8 @@ diff -ruN a/Y51_SE2Online/Engine/OwnStories.cs b/Y51_SE2Online/Engine/OwnStories
  	public static Type? Resolve(string typeName)
  	{
 diff -ruN a/Y51_SE2Online/Engine/Y51PeerTransport.cs b/Y51_SE2Online/Engine/Y51PeerTransport.cs
---- a/Y51_SE2Online/Engine/Y51PeerTransport.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/Engine/Y51PeerTransport.cs	2026-12-05 05:01:14.452064596 +0000
+--- a/Y51_SE2Online/Engine/Y51PeerTransport.cs	2026-12-07 23:44:13.217593500 +0100
++++ b/Y51_SE2Online/Engine/Y51PeerTransport.cs	2026-12-07 23:44:14.589204300 +0100
 @@ -880,7 +880,7 @@
  	{
  		if (story is StoryProgress.Complete complete) return new StoryOut { Id = id, Completion = complete.Completion };
@@ -502,8 +511,8 @@ diff -ruN a/Y51_SE2Online/Engine/Y51PeerTransport.cs b/Y51_SE2Online/Engine/Y51P
  		{
  			string name = OwnStories.Short(move.StateMachine.GetType().FullName ?? "?");
 diff -ruN a/Y51_SE2Online/KeenNetcode/HostWorld.cs b/Y51_SE2Online/KeenNetcode/HostWorld.cs
---- a/Y51_SE2Online/KeenNetcode/HostWorld.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/KeenNetcode/HostWorld.cs	2026-12-05 05:01:14.452239059 +0000
+--- a/Y51_SE2Online/KeenNetcode/HostWorld.cs	2026-12-07 23:44:13.393594500 +0100
++++ b/Y51_SE2Online/KeenNetcode/HostWorld.cs	2026-12-07 23:44:14.599785700 +0100
 @@ -454,6 +454,7 @@
  		UpdatePings();
  		UpdateHacks(session);
@@ -513,8 +522,8 @@ diff -ruN a/Y51_SE2Online/KeenNetcode/HostWorld.cs b/Y51_SE2Online/KeenNetcode/H
  		UpdatePunches();
  		UpdateVoicePositions();
 diff -ruN a/Y51_SE2Online/MpPlugin.cs b/Y51_SE2Online/MpPlugin.cs
---- a/Y51_SE2Online/MpPlugin.cs	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online/MpPlugin.cs	2026-12-05 05:01:14.452398279 +0000
+--- a/Y51_SE2Online/MpPlugin.cs	2026-12-07 23:44:13.289507700 +0100
++++ b/Y51_SE2Online/MpPlugin.cs	2026-12-07 23:44:14.610862500 +0100
 @@ -93,7 +93,7 @@
  
  	// The game's -plugins: loader adds a plugin assembly to the engine's type index before constructing it; Pulsar does
@@ -588,11 +597,12 @@ diff -ruN a/Y51_SE2Online/MpPlugin.cs b/Y51_SE2Online/MpPlugin.cs
  		LaunchArgs = host.Args ?? Array.Empty<string>();
  		_options = new MpOptions();
 diff -ruN a/Y51_SE2Online.csproj b/Y51_SE2Online.csproj
---- a/Y51_SE2Online.csproj	2026-12-04 20:30:32.000000000 +0000
-+++ b/Y51_SE2Online.csproj	2026-12-05 05:01:14.452509026 +0000
-@@ -1,9 +1,10 @@
- <Project Sdk="Microsoft.NET.Sdk">
+--- a/Y51_SE2Online.csproj	2026-12-07 23:44:12.224271200 +0100
++++ b/Y51_SE2Online.csproj	2026-12-07 23:44:22.162726800 +0100
+@@ -2,10 +2,11 @@
    <PropertyGroup>
+     <!-- Side builds (obj-linux and similar) must not be compiled into the plugin. -->
+     <DefaultItemExcludes>$(DefaultItemExcludes);obj*/**;bin*/**</DefaultItemExcludes>
 -    <TargetFramework>net9.0</TargetFramework>
 +    <TargetFramework>net10.0</TargetFramework>
      <PlatformTarget>x64</PlatformTarget>
@@ -602,7 +612,7 @@ diff -ruN a/Y51_SE2Online.csproj b/Y51_SE2Online.csproj
      <Nullable>disable</Nullable>
      <ImplicitUsings>disable</ImplicitUsings>
      <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-@@ -17,12 +18,13 @@
+@@ -19,12 +20,13 @@
    </PropertyGroup>
  
    <PropertyGroup Condition="'$(SE2Bin)' == ''">
@@ -617,7 +627,7 @@ diff -ruN a/Y51_SE2Online.csproj b/Y51_SE2Online.csproj
    </ItemGroup>
  
    <ItemGroup>
-@@ -34,6 +36,7 @@
+@@ -36,6 +38,7 @@
      <Publicize Include="VRage.Physics" IncludeVirtualMembers="false" />
    </ItemGroup>
    <ItemGroup>
@@ -626,8 +636,8 @@ diff -ruN a/Y51_SE2Online.csproj b/Y51_SE2Online.csproj
      <None Remove="Tools\**" />
    </ItemGroup>
 diff -ruN a/Y51_SE2Online.xml b/Y51_SE2Online.xml
---- a/Y51_SE2Online.xml	1970-01-01 00:00:00.000000000 +0000
-+++ b/Y51_SE2Online.xml	2026-12-05 05:01:14.452567811 +0000
+--- a/Y51_SE2Online.xml	1970-01-01 01:00:00.000000000 +0100
++++ b/Y51_SE2Online.xml	2026-12-07 23:44:14.624771700 +0100
 @@ -0,0 +1,14 @@
 +<?xml version="1.0"?>
 +<PluginData xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="GitHubPlugin">
