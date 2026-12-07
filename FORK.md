@@ -11,16 +11,17 @@ German version: [FORK.de.md](FORK.de.md)
 | Installer | Upstream was renamed from `se2online-pterodactyl`; its installer could no longer unpack the project (`Could not unpack project sources`). All download URLs now point to this fork. |
 | Runtime image | `ghcr.io/meigrafd/se2online-pulsar:latest`, built by `.github/workflows/publish-image.yml`. The entrypoint fetches the start script from this fork. |
 | `run-se2online-pulsar.sh` | Safe Steam login, console log mirroring, clean stop (see below). |
-| `Y51_SE2Online/` | SE2 Online plugin **0.18.14** (upstream egg: 0.18.3) with the Linux headless changes. |
-| `tools/update-se2online-plugin.sh` | Updates the plugin of an existing server to the latest SE2 Online version. |
-| `patches/se2online-linux-headless.patch` | The Linux headless changes as a patch against SE2 Online 0.18.14. |
+| `Y51_SE2Online/` | Current SE2 Online plugin (upstream egg: 0.18.3) with the Linux headless changes, kept up to date by a GitHub Action and shipped in the image. |
+| `.github/workflows/update-plugin.yml` | Checks hourly for a new SE2 Online version, updates `Y51_SE2Online/` and builds a new image. |
+| `tools/update-se2online-plugin.sh` | Updates a plugin folder to the latest SE2 Online version (used by the workflow; also usable by hand on the host). |
+| `patches/se2online-linux-headless.patch` | The Linux headless changes as a patch against the current SE2 Online version. |
 
 ## Setup
 
 1. Import `egg-se2online-pterodactyl.json` into the panel (or, for an existing egg, set the Docker image and the install script from that file).
 2. Create the server as described in [README.md](README.md). The startup command stays `bash ./run-se2online-pulsar.sh`.
 
-Existing servers: the entrypoint replaces `run-se2online-pulsar.sh` on every start with the version from this fork. The installer does **not** overwrite an existing `Y51_SE2Online` folder; use the update script (below) for that.
+Existing servers: the entrypoint replaces `run-se2online-pulsar.sh` on every start with the version from this fork, and the start script installs the plugin from the image (see below).
 
 ## Start script `run-se2online-pulsar.sh`
 
@@ -44,9 +45,25 @@ Existing servers: the entrypoint replaces `run-se2online-pulsar.sh` on every sta
 
 **Safe to replace while running** – the whole script is wrapped in `{ … }`, so bash reads it completely before running.
 
-## Plugin 0.18.14
+## Automatic plugin updates
 
-Players can only join with **exactly** the server's SE2 Online version. Changes against upstream [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online):
+Players can only join with **exactly** the server's SE2 Online version, so the server has to follow new releases quickly.
+
+1. The workflow **Update SE2 Online plugin** (`.github/workflows/update-plugin.yml`) runs every hour. It downloads [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online), and if the version changed it applies the Linux patch, commits `Y51_SE2Online/` and builds a new image `ghcr.io/meigrafd/se2online-pulsar:latest` (also tagged `plugin-<version>`).
+2. On each start, Wings pulls the current image. `run-se2online-pulsar.sh` compares the plugin in the image with the one in the server volume and, if they differ, replaces it. The old folder is kept as `Y51_SE2Online.bak-<version>-<date>` (newest 3).
+3. So after a new release: wait for the workflow (or start it by hand), then **restart the server**. A Pelican schedule with a daily restart makes this fully automatic.
+
+**Start by hand:** GitHub → *Actions* → *Update SE2 Online plugin* → *Run workflow*. Options: `ref` (SE2Online branch/tag/commit, default `main`), `force` (reinstall even if the version is the same, or upstream added new engine components), `rebuild` (build the image even without a plugin change).
+
+**If the workflow fails:** usually the Linux patch no longer fits the new upstream code, or upstream added engine components that the patch must register. Nothing is changed and the server keeps the previous version; GitHub sends a notification. The patch then has to be ported by hand (apply with rejects, fix, regenerate `patches/…` and the copy embedded in `tools/update-se2online-plugin.sh`).
+
+**Opt out:** set the environment variable `SE2_PLUGIN_SYNC=0` for a server to keep a hand-managed plugin folder.
+
+**Rollback:** run the old image tag (`ghcr.io/meigrafd/se2online-pulsar:plugin-<version>`) as the server's Docker image, or stop the server and move a `Y51_SE2Online.bak-…` folder back with `SE2_PLUGIN_SYNC=0`.
+
+## Plugin changes
+
+Changes against upstream [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online):
 
 | File | Change |
 |---|---|
@@ -58,7 +75,7 @@ Players can only join with **exactly** the server's SE2 Online version. Changes 
 
 ## Update script `tools/update-se2online-plugin.sh`
 
-Run it on the Docker host as root, with the game server **stopped**:
+Normally not needed (the workflow uses it). By hand: run it on the Docker host as root, with the game server **stopped** and `SE2_PLUGIN_SYNC=0` set, otherwise the next start replaces the folder with the image's plugin again:
 
 ```bash
 apt install curl tar patch                                     # if missing
@@ -75,7 +92,7 @@ Steps: download and compare versions → stop if upstream added unknown engine c
 - **`"` in the Steam password:** SteamCMD cannot read it. Leave the password empty and type it into the console.
 - **Non-ASCII characters (`ä ö ü ß § €`)** in the password probably fail (SteamCMD runs without a UTF-8 locale).
 - **Username:** use the Steam account name, not the e-mail or display name.
-- **Plugin 0.18.14:** not yet compile-tested here; the first server start shows whether Pulsar builds it.
+- **Plugin builds:** the workflow cannot compile the plugin (needs the game files). The first server start after an update shows whether Pulsar builds it; if not, roll back (see above).
 - After the first successful start, clear the panel variable **Starting Scenario**, otherwise a restart may create a new world.
 
 ## Troubleshooting

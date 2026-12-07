@@ -1,6 +1,6 @@
 # Space Engineers 2 Multiplayer Pterodactyl Egg — SE2 Online Linux Dedicated Server
 
-> **Fork:** this repository adds Pelican/Linux fixes, a safer start script and SE2 Online 0.18.14. See [FORK.md](FORK.md) (Deutsch: [FORK.de.md](FORK.de.md)).
+> **Fork:** this repository adds Pelican/Linux fixes, a safer start script and automatic SE2 Online plugin updates. See [FORK.md](FORK.md) (Deutsch: [FORK.de.md](FORK.de.md)).
 
 This repository provides a **Space Engineers 2 multiplayer Pterodactyl egg** and Linux dedicated-server setup using **SE2 Online**. Use it to host a multiplayer Space Engineers 2 server with Pterodactyl, Wings, Docker, SteamCMD, Pulsar, and LinuxCompat. See [README-FR.md](README-FR.md) for the French guide, or continue below for setup, Steam access, updates, ports, and limitations.
 

@@ -11,16 +11,17 @@ English version: [FORK.md](FORK.md)
 | Installer | Upstream wurde von `se2online-pterodactyl` umbenannt; der Installer konnte das Projekt nicht mehr entpacken (`Could not unpack project sources`). Alle Download-URLs zeigen jetzt auf diesen Fork. |
 | Laufzeit-Image | `ghcr.io/meigrafd/se2online-pulsar:latest`, gebaut von `.github/workflows/publish-image.yml`. Der Entrypoint lädt das Startskript aus diesem Fork. |
 | `run-se2online-pulsar.sh` | Sicherer Steam-Login, Log-Spiegelung in die Konsole, sauberer Stopp (siehe unten). |
-| `Y51_SE2Online/` | SE2-Online-Plugin **0.18.14** (Upstream-Egg: 0.18.3) mit den Linux-Headless-Änderungen. |
-| `tools/update-se2online-plugin.sh` | Aktualisiert das Plugin eines bestehenden Servers auf die neueste SE2-Online-Version. |
-| `patches/se2online-linux-headless.patch` | Die Linux-Headless-Änderungen als Patch gegen SE2 Online 0.18.14. |
+| `Y51_SE2Online/` | Aktuelles SE2-Online-Plugin (Upstream-Egg: 0.18.3) mit den Linux-Headless-Änderungen, per GitHub Action aktuell gehalten und im Image enthalten. |
+| `.github/workflows/update-plugin.yml` | Prüft stündlich auf eine neue SE2-Online-Version, aktualisiert `Y51_SE2Online/` und baut ein neues Image. |
+| `tools/update-se2online-plugin.sh` | Aktualisiert einen Plugin-Ordner auf die neueste SE2-Online-Version (vom Workflow genutzt; auch von Hand auf dem Host nutzbar). |
+| `patches/se2online-linux-headless.patch` | Die Linux-Headless-Änderungen als Patch gegen die aktuelle SE2-Online-Version. |
 
 ## Einrichtung
 
 1. `egg-se2online-pterodactyl.json` im Panel importieren (oder beim bestehenden Egg Docker-Image und Installationsskript aus dieser Datei übernehmen).
 2. Server wie in [README.md](README.md) beschrieben anlegen. Der Startbefehl bleibt `bash ./run-se2online-pulsar.sh`.
 
-Bestehende Server: Der Entrypoint ersetzt `run-se2online-pulsar.sh` bei jedem Start durch die Version aus diesem Fork. Einen vorhandenen Ordner `Y51_SE2Online` überschreibt der Installer **nicht**; dafür das Update-Skript (unten) verwenden.
+Bestehende Server: Der Entrypoint ersetzt `run-se2online-pulsar.sh` bei jedem Start durch die Version aus diesem Fork, und das Startskript installiert das Plugin aus dem Image (siehe unten).
 
 ## Startskript `run-se2online-pulsar.sh`
 
@@ -44,9 +45,25 @@ Bestehende Server: Der Entrypoint ersetzt `run-se2online-pulsar.sh` bei jedem St
 
 **Austausch im laufenden Betrieb** – das ganze Skript ist in `{ … }` gekapselt, bash liest es vor der Ausführung komplett ein.
 
-## Plugin 0.18.14
+## Automatische Plugin-Updates
 
-Spieler können nur mit **exakt** der SE2-Online-Version des Servers beitreten. Änderungen gegenüber Upstream [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online):
+Spieler können nur mit **exakt** der SE2-Online-Version des Servers beitreten, der Server muss neuen Versionen also schnell folgen.
+
+1. Der Workflow **Update SE2 Online plugin** (`.github/workflows/update-plugin.yml`) läuft stündlich. Er lädt [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online) und, falls sich die Version geändert hat, wendet den Linux-Patch an, committet `Y51_SE2Online/` und baut ein neues Image `ghcr.io/meigrafd/se2online-pulsar:latest` (zusätzlich mit Tag `plugin-<version>`).
+2. Bei jedem Start zieht Wings das aktuelle Image. `run-se2online-pulsar.sh` vergleicht das Plugin im Image mit dem im Server-Volume und ersetzt es, wenn sie sich unterscheiden. Der alte Ordner bleibt als `Y51_SE2Online.bak-<version>-<datum>` erhalten (die neuesten 3).
+3. Nach einem neuen Release also: Workflow abwarten (oder von Hand starten), dann **Server neu starten**. Mit einem täglichen Neustart als Pelican-Zeitplan läuft das komplett automatisch.
+
+**Von Hand starten:** GitHub → *Actions* → *Update SE2 Online plugin* → *Run workflow*. Optionen: `ref` (SE2Online-Branch/-Tag/-Commit, Standard `main`), `force` (neu installieren, auch bei gleicher Version oder neuen Engine-Komponenten upstream), `rebuild` (Image auch ohne Plugin-Änderung bauen).
+
+**Wenn der Workflow fehlschlägt:** Meist passt der Linux-Patch nicht mehr auf den neuen Upstream-Code, oder Upstream hat Engine-Komponenten hinzugefügt, die der Patch registrieren muss. Es wird nichts geändert, der Server behält die bisherige Version; GitHub schickt eine Benachrichtigung. Dann muss der Patch von Hand portiert werden (mit Rejects anwenden, korrigieren, `patches/…` und die Kopie in `tools/update-se2online-plugin.sh` neu erzeugen).
+
+**Abschalten:** Für einen Server die Umgebungsvariable `SE2_PLUGIN_SYNC=0` setzen, um den Plugin-Ordner selbst zu verwalten.
+
+**Zurückrollen:** Den alten Image-Tag (`ghcr.io/meigrafd/se2online-pulsar:plugin-<version>`) als Docker-Image des Servers eintragen, oder den Server stoppen und mit `SE2_PLUGIN_SYNC=0` einen `Y51_SE2Online.bak-…`-Ordner zurückschieben.
+
+## Plugin-Änderungen
+
+Änderungen gegenüber Upstream [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online):
 
 | Datei | Änderung |
 |---|---|
@@ -58,7 +75,7 @@ Spieler können nur mit **exakt** der SE2-Online-Version des Servers beitreten. 
 
 ## Update-Skript `tools/update-se2online-plugin.sh`
 
-Auf dem Docker-Host als root ausführen, Spielserver **gestoppt**:
+Normalerweise nicht nötig (der Workflow nutzt es). Von Hand: auf dem Docker-Host als root ausführen, Spielserver **gestoppt** und `SE2_PLUGIN_SYNC=0` gesetzt, sonst ersetzt der nächste Start den Ordner wieder durch das Plugin aus dem Image:
 
 ```bash
 apt install curl tar patch                                     # falls nötig
@@ -75,7 +92,7 @@ Ablauf: herunterladen und Versionen vergleichen → Abbruch, wenn Upstream unbek
 - **`"` im Steam-Passwort:** kann SteamCMD nicht lesen. Passwort leer lassen und in der Konsole eingeben.
 - **Nicht-ASCII-Zeichen (`ä ö ü ß § €`)** im Passwort scheitern vermutlich (SteamCMD läuft ohne UTF-8-Locale).
 - **Benutzername:** den Steam-Kontonamen verwenden, nicht E-Mail oder Anzeigenamen.
-- **Plugin 0.18.14:** hier noch nicht kompiliert getestet; der erste Serverstart zeigt, ob Pulsar es baut.
+- **Plugin-Build:** Der Workflow kann das Plugin nicht kompilieren (braucht die Spieldateien). Der erste Serverstart nach einem Update zeigt, ob Pulsar es baut; falls nicht, zurückrollen (siehe oben).
 - Nach dem ersten erfolgreichen Start die Panel-Variable **Starting Scenario** leeren, sonst legt ein Neustart evtl. eine neue Welt an.
 
 ## Fehlersuche
