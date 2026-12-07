@@ -34,6 +34,14 @@ RUN test -x /opt/steamcmd/linux32/steamcmd \
  && chown -R container:container /opt/steamcmd-home \
  && rm -rf /tmp/steamcmd-build-home
 
+# SE2 Online plugin (patched for Linux). run-se2online-pulsar.sh copies it into
+# the server volume when the content id differs from the installed copy.
+COPY Y51_SE2Online /opt/se2online/Y51_SE2Online
+RUN chmod -R a+rX /opt/se2online \
+ && cd /opt/se2online/Y51_SE2Online \
+ && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16 > /opt/se2online/Y51_SE2Online.id \
+ && echo "SE2 Online plugin id: $(cat /opt/se2online/Y51_SE2Online.id)"
+
 ENV DOTNET_ROOT=/usr/share/dotnet \
     PATH="/usr/share/dotnet:${PATH}" \
     STEAMCMD=/opt/steamcmd/steamcmd.sh \

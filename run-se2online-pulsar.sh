@@ -454,6 +454,43 @@ for f in "$PULSAR_BIN" "$GAME2_DIR/SpaceEngineers2.exe" "$GAME2_DIR/SpaceEnginee
   if [[ ! -f "$f" ]]; then echo "ERROR: required file missing: $f"; exit 2; fi
 done
 if [[ ! -x "$PULSAR_BIN" ]]; then echo "ERROR: Modern.bin is not executable. Extract Pulsar for Linux and keep its execute permission."; exit 2; fi
+
+# The image carries the current SE2 Online plugin (patched for Linux) in
+# /opt/se2online/Y51_SE2Online, plus a content id. If the plugin in the volume
+# came from a different image, replace it, so a new image plus a restart is all
+# an update needs. The old folder is kept as Y51_SE2Online.bak-<version>-<date>
+# (newest 3). Set SE2_PLUGIN_SYNC=0 to manage the plugin folder by hand.
+IMAGE_PLUGIN="${SE2_IMAGE_PLUGIN_DIR:-/opt/se2online/Y51_SE2Online}"
+IMAGE_PLUGIN_ID_FILE="${IMAGE_PLUGIN}.id"
+VOLUME_PLUGIN="$ROOT/Y51_SE2Online"
+VOLUME_PLUGIN_ID_FILE="$VOLUME_PLUGIN/.image-plugin-id"
+plugin_version() { sed -n 's/.*Version = "\([0-9.]*\)".*/\1/p' "$1/CurrentBundle.cs" 2>/dev/null | head -1; }
+if [[ "${SE2_PLUGIN_SYNC:-1}" == "0" ]]; then
+  echo "Plugin sync disabled (SE2_PLUGIN_SYNC=0); using $VOLUME_PLUGIN as is."
+elif [[ -f "$IMAGE_PLUGIN/Y51_SE2Online.xml" && -s "$IMAGE_PLUGIN_ID_FILE" ]]; then
+  IMAGE_PLUGIN_ID="$(cat "$IMAGE_PLUGIN_ID_FILE")"
+  VOLUME_PLUGIN_ID="$(cat "$VOLUME_PLUGIN_ID_FILE" 2>/dev/null || true)"
+  if [[ "$IMAGE_PLUGIN_ID" != "$VOLUME_PLUGIN_ID" ]]; then
+    OLD_PLUGIN_VERSION="$(plugin_version "$VOLUME_PLUGIN")"
+    NEW_PLUGIN_VERSION="$(plugin_version "$IMAGE_PLUGIN")"
+    echo "Installing SE2 Online plugin ${NEW_PLUGIN_VERSION:-unknown} from the image (was ${OLD_PLUGIN_VERSION:-none})..."
+    PLUGIN_STAGE="$(mktemp -d "$ROOT/.Y51_SE2Online.new.XXXXXX")"
+    cp -R "$IMAGE_PLUGIN/." "$PLUGIN_STAGE/"
+    printf '%s\n' "$IMAGE_PLUGIN_ID" > "$PLUGIN_STAGE/.image-plugin-id"
+    chmod -R u+rwX "$PLUGIN_STAGE"
+    if [[ -e "$VOLUME_PLUGIN" ]]; then
+      PLUGIN_BACKUP="$VOLUME_PLUGIN.bak-${OLD_PLUGIN_VERSION:-old}-$(date +%Y%m%d-%H%M%S)"
+      mv -- "$VOLUME_PLUGIN" "$PLUGIN_BACKUP"
+      echo "Previous plugin kept in $PLUGIN_BACKUP"
+    fi
+    mv -- "$PLUGIN_STAGE" "$VOLUME_PLUGIN"
+    # Keep only the newest 3 backups.
+    mapfile -t PLUGIN_BACKUPS < <(ls -1dt "$VOLUME_PLUGIN".bak-* 2>/dev/null || true)
+    for old in "${PLUGIN_BACKUPS[@]:3}"; do rm -rf -- "$old"; done
+    echo "SE2 Online plugin ${NEW_PLUGIN_VERSION:-unknown} installed; Pulsar recompiles it on this start (takes longer)."
+  fi
+fi
+
 if [[ ! -f "$ROOT/Y51_SE2Online/Y51_SE2Online.xml" ]]; then echo "ERROR: local Y51 descriptor missing."; exit 2; fi
 
 # Wings exposes the primary Pterodactyl allocation as SERVER_PORT. Keep the
