@@ -12,7 +12,7 @@ German version: [FORK.de.md](FORK.de.md)
 | Runtime image | `ghcr.io/meigrafd/se2online-pulsar:latest`, built by `.github/workflows/publish-image.yml`. The entrypoint fetches the start script from this fork. |
 | `run-se2online-pulsar.sh` | Safe Steam login, console log mirroring, clean stop (see below). |
 | `Y51_SE2Online/` | Current SE2 Online plugin (upstream egg: 0.18.3) with the Linux headless changes, kept up to date by a GitHub Action and shipped in the image. |
-| `.github/workflows/update-plugin.yml` | Checks hourly for a new SE2 Online version, updates `Y51_SE2Online/` and builds a new image. |
+| `.github/workflows/update-plugin.yml` | Checks every 15 minutes for a new SE2 Online version, updates `Y51_SE2Online/` and builds a new image. |
 | `tools/update-se2online-plugin.sh` | Updates a plugin folder to the latest SE2 Online version (used by the workflow; also usable by hand on the host). |
 | `patches/se2online-linux-headless.patch` | The Linux headless changes as a patch against the current SE2 Online version. |
 
@@ -49,7 +49,7 @@ Existing servers: the entrypoint replaces `run-se2online-pulsar.sh` on every sta
 
 Players can only join with **exactly** the server's SE2 Online version, so the server has to follow new releases quickly.
 
-1. The workflow **Update SE2 Online plugin** (`.github/workflows/update-plugin.yml`) runs every hour. It downloads [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online), and if the version changed it applies the Linux patch, commits `Y51_SE2Online/` and builds a new image `ghcr.io/meigrafd/se2online-pulsar:latest` (also tagged `plugin-<version>`).
+1. The workflow **Update SE2 Online plugin** (`.github/workflows/update-plugin.yml`) runs every 15 minutes (GitHub may delay or skip scheduled runs, so it can take longer; start it manually if you are in a hurry). It downloads [yellow5111/SE2Online](https://github.com/yellow5111/SE2Online), and if the version changed it applies the Linux patch, commits `Y51_SE2Online/` and builds a new image `ghcr.io/meigrafd/se2online-pulsar:latest` (also tagged `plugin-<version>`).
 2. On each start, Wings pulls the current image. `run-se2online-pulsar.sh` compares the plugin in the image with the one in the server volume and, if they differ, replaces it. The old folder is kept as `Y51_SE2Online.bak-<version>-<date>` (newest 3).
 3. So after a new release: wait for the workflow (or start it by hand), then **restart the server**. A Pelican schedule with a daily restart makes this fully automatic.
 

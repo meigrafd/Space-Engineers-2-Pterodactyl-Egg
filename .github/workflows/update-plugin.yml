@@ -9,7 +9,7 @@ name: Update SE2 Online plugin
 
 on:
   schedule:
-    - cron: "23 * * * *" # hourly
+    - cron: "8,23,38,53 * * * *" # every 15 min, off the full hour (GitHub delays or drops scheduled runs under load)
   workflow_dispatch:
     inputs:
       ref:
