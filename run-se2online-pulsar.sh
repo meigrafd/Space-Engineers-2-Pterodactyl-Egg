@@ -455,40 +455,49 @@ for f in "$PULSAR_BIN" "$GAME2_DIR/SpaceEngineers2.exe" "$GAME2_DIR/SpaceEnginee
 done
 if [[ ! -x "$PULSAR_BIN" ]]; then echo "ERROR: Modern.bin is not executable. Extract Pulsar for Linux and keep its execute permission."; exit 2; fi
 
-# The image carries the current SE2 Online plugin (patched for Linux) in
-# /opt/se2online/Y51_SE2Online, plus a content id. If the plugin in the volume
-# came from a different image, replace it, so a new image plus a restart is all
-# an update needs. The old folder is kept as Y51_SE2Online.bak-<version>-<date>
-# (newest 3). Set SE2_PLUGIN_SYNC=0 to manage the plugin folder by hand.
-IMAGE_PLUGIN="${SE2_IMAGE_PLUGIN_DIR:-/opt/se2online/Y51_SE2Online}"
-IMAGE_PLUGIN_ID_FILE="${IMAGE_PLUGIN}.id"
-VOLUME_PLUGIN="$ROOT/Y51_SE2Online"
-VOLUME_PLUGIN_ID_FILE="$VOLUME_PLUGIN/.image-plugin-id"
+# The image carries the current SE2 Online plugin (patched for Linux) and the
+# matching LinuxCompat source in /opt/se2online, each with a content id. If a
+# copy in the volume came from a different image, replace it, so a new image
+# plus a restart is all an update needs. The old folder is kept as
+# <folder>.bak-<version>-<date> (newest 3). Set SE2_PLUGIN_SYNC=0 to manage
+# both folders by hand.
 plugin_version() { sed -n 's/.*Version = "\([0-9.]*\)".*/\1/p' "$1/CurrentBundle.cs" 2>/dev/null | head -1; }
-if [[ "${SE2_PLUGIN_SYNC:-1}" == "0" ]]; then
-  echo "Plugin sync disabled (SE2_PLUGIN_SYNC=0); using $VOLUME_PLUGIN as is."
-elif [[ -f "$IMAGE_PLUGIN/Y51_SE2Online.xml" && -s "$IMAGE_PLUGIN_ID_FILE" ]]; then
-  IMAGE_PLUGIN_ID="$(cat "$IMAGE_PLUGIN_ID_FILE")"
-  VOLUME_PLUGIN_ID="$(cat "$VOLUME_PLUGIN_ID_FILE" 2>/dev/null || true)"
-  if [[ "$IMAGE_PLUGIN_ID" != "$VOLUME_PLUGIN_ID" ]]; then
-    OLD_PLUGIN_VERSION="$(plugin_version "$VOLUME_PLUGIN")"
-    NEW_PLUGIN_VERSION="$(plugin_version "$IMAGE_PLUGIN")"
-    echo "Installing SE2 Online plugin ${NEW_PLUGIN_VERSION:-unknown} from the image (was ${OLD_PLUGIN_VERSION:-none})..."
-    PLUGIN_STAGE="$(mktemp -d "$ROOT/.Y51_SE2Online.new.XXXXXX")"
-    cp -R "$IMAGE_PLUGIN/." "$PLUGIN_STAGE/"
-    printf '%s\n' "$IMAGE_PLUGIN_ID" > "$PLUGIN_STAGE/.image-plugin-id"
-    chmod -R u+rwX "$PLUGIN_STAGE"
-    if [[ -e "$VOLUME_PLUGIN" ]]; then
-      PLUGIN_BACKUP="$VOLUME_PLUGIN.bak-${OLD_PLUGIN_VERSION:-old}-$(date +%Y%m%d-%H%M%S)"
-      mv -- "$VOLUME_PLUGIN" "$PLUGIN_BACKUP"
-      echo "Previous plugin kept in $PLUGIN_BACKUP"
-    fi
-    mv -- "$PLUGIN_STAGE" "$VOLUME_PLUGIN"
-    # Keep only the newest 3 backups.
-    mapfile -t PLUGIN_BACKUPS < <(ls -1dt "$VOLUME_PLUGIN".bak-* 2>/dev/null || true)
-    for old in "${PLUGIN_BACKUPS[@]:3}"; do rm -rf -- "$old"; done
-    echo "SE2 Online plugin ${NEW_PLUGIN_VERSION:-unknown} installed; Pulsar recompiles it on this start (takes longer)."
+linux_compat_version() { sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$1/Directory.Build.props" 2>/dev/null | head -1; }
+# sync_from_image <label> <image dir> <volume dir> <file that must exist> <version function>
+sync_from_image() {
+  local label="$1" image_dir="$2" volume_dir="$3" marker="$4" version_fn="$5"
+  local image_id volume_id old_version new_version stage backup old
+  local -a backups
+  [[ -f "$image_dir/$marker" && -s "$image_dir.id" ]] || return 0
+  image_id="$(cat "$image_dir.id")"
+  volume_id="$(cat "$volume_dir/.image-plugin-id" 2>/dev/null || true)"
+  [[ "$image_id" != "$volume_id" ]] || return 0
+  old_version="$("$version_fn" "$volume_dir")"
+  new_version="$("$version_fn" "$image_dir")"
+  echo "Installing $label ${new_version:-unknown} from the image (was ${old_version:-none})..."
+  mkdir -p "$(dirname "$volume_dir")"
+  stage="$(mktemp -d "$(dirname "$volume_dir")/.$(basename "$volume_dir").new.XXXXXX")"
+  cp -R "$image_dir/." "$stage/"
+  printf '%s\n' "$image_id" > "$stage/.image-plugin-id"
+  chmod -R u+rwX "$stage"
+  if [[ -e "$volume_dir" ]]; then
+    backup="$volume_dir.bak-${old_version:-old}-$(date +%Y%m%d-%H%M%S)"
+    mv -- "$volume_dir" "$backup"
+    echo "Previous $label kept in $backup"
   fi
+  mv -- "$stage" "$volume_dir"
+  # Keep only the newest 3 backups.
+  mapfile -t backups < <(ls -1dt "$volume_dir".bak-* 2>/dev/null || true)
+  for old in "${backups[@]:3}"; do rm -rf -- "$old"; done
+  echo "$label ${new_version:-unknown} installed; Pulsar recompiles it on this start (takes longer)."
+}
+if [[ "${SE2_PLUGIN_SYNC:-1}" == "0" ]]; then
+  echo "Plugin sync disabled (SE2_PLUGIN_SYNC=0); using Y51_SE2Online and CometWorks/linux-compat2 as they are."
+else
+  sync_from_image "SE2 Online plugin" "${SE2_IMAGE_PLUGIN_DIR:-/opt/se2online/Y51_SE2Online}" \
+    "$ROOT/Y51_SE2Online" Y51_SE2Online.xml plugin_version
+  sync_from_image "LinuxCompat" "${SE2_IMAGE_LINUX_COMPAT_DIR:-/opt/se2online/linux-compat2}" \
+    "$ROOT/CometWorks/linux-compat2" ClientPlugin/ClientPlugin.xml linux_compat_version
 fi
 
 if [[ ! -f "$ROOT/Y51_SE2Online/Y51_SE2Online.xml" ]]; then echo "ERROR: local Y51 descriptor missing."; exit 2; fi

@@ -34,13 +34,16 @@ RUN test -x /opt/steamcmd/linux32/steamcmd \
  && chown -R container:container /opt/steamcmd-home \
  && rm -rf /tmp/steamcmd-build-home
 
-# SE2 Online plugin (patched for Linux). run-se2online-pulsar.sh copies it into
-# the server volume when the content id differs from the installed copy.
+# SE2 Online plugin (patched for Linux) and the LinuxCompat source that matches
+# the current game build. run-se2online-pulsar.sh copies each into the server
+# volume when its content id differs from the installed copy.
 COPY Y51_SE2Online /opt/se2online/Y51_SE2Online
+COPY linux-compat2 /opt/se2online/linux-compat2
 RUN chmod -R a+rX /opt/se2online \
- && cd /opt/se2online/Y51_SE2Online \
- && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16 > /opt/se2online/Y51_SE2Online.id \
- && echo "SE2 Online plugin id: $(cat /opt/se2online/Y51_SE2Online.id)"
+ && for d in Y51_SE2Online linux-compat2; do \
+      (cd "/opt/se2online/$d" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16) > "/opt/se2online/$d.id" \
+      && echo "$d id: $(cat "/opt/se2online/$d.id")" || exit 1; \
+    done
 
 ENV DOTNET_ROOT=/usr/share/dotnet \
     PATH="/usr/share/dotnet:${PATH}" \

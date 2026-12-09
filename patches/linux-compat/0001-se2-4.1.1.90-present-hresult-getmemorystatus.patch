@@ -1,0 +1,46 @@
+diff --git a/ClientPlugin/Platform/LinuxEngineComponents.cs b/ClientPlugin/Platform/LinuxEngineComponents.cs
+index 54f1986..95ec574 100644
+--- a/ClientPlugin/Platform/LinuxEngineComponents.cs
++++ b/ClientPlugin/Platform/LinuxEngineComponents.cs
+@@ -36,6 +36,23 @@ internal sealed class LinuxMemoryEngineComponent : EngineComponent, IPlatformMem
+     /// Linux equivalent of the Win32 <c>GlobalMemoryStatusEx</c> page-file report: the commit
+     /// limit and the still uncommitted remainder come from <c>/proc/meminfo</c>.
+     /// </summary>
++    /// <summary>Memory figures from /proc/meminfo for the game's allocation-failure log (SE2 4.1.1.90+).</summary>
++    public string GetMemoryStatus()
++    {
++        try
++        {
++            var parts = new List<string>();
++            foreach (string line in File.ReadLines("/proc/meminfo"))
++                foreach (string key in new[] { "MemTotal:", "MemAvailable:", "SwapFree:", "CommitLimit:", "Committed_AS:" })
++                    if (line.StartsWith(key, StringComparison.Ordinal)) parts.Add($"{key.TrimEnd(':')} {ReadMeminfoBytes(line) / (1024 * 1024)} MiB");
++            return parts.Count > 0 ? string.Join(", ", parts) : "Memory status unavailable.";
++        }
++        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
++        {
++            return "Memory status unavailable.";
++        }
++    }
++
+     public bool TryGetCommitInfo(out long availableCommitBytes, out long commitLimitBytes)
+     {
+         availableCommitBytes = 0L;
+diff --git a/ClientPlugin/Platform/SdlPlatformWindow.cs b/ClientPlugin/Platform/SdlPlatformWindow.cs
+index 279f49d..40ee9b9 100644
+--- a/ClientPlugin/Platform/SdlPlatformWindow.cs
++++ b/ClientPlugin/Platform/SdlPlatformWindow.cs
+@@ -266,10 +266,11 @@ public void UpdateRenderTargetSize(Vector2I size)
+         }
+     }
+ 
+-    public void Present(nint swapChain, int syncInterval, int flags)
++    public int Present(nint swapChain, int syncInterval, int flags)
+     {
+         void** vtable = *(void***)swapChain;
+-        _ = ((delegate* unmanaged<nint, uint, uint, int>)vtable[8])(
++        // SE2 4.1.1.90 reads the HRESULT.
++        return ((delegate* unmanaged<nint, uint, uint, int>)vtable[8])(
+             swapChain,
+             (uint)syncInterval,
+             (uint)flags

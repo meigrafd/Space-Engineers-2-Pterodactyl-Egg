@@ -8,6 +8,7 @@ on:
       - .dockerignore
       - entrypoint.sh
       - Y51_SE2Online/**
+      - linux-compat2/**
       - .github/workflows/publish-image.yml
   workflow_dispatch:
   workflow_call:

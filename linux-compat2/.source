@@ -1,0 +1,4 @@
+upstream=https://github.com/CometWorks/linux-compat2
+commit=f713880a05e1ffad2d6b489a6c1bc3c36103e030
+version=1.1.5
+patch=0001-se2-4.1.1.90-present-hresult-getmemorystatus.patch

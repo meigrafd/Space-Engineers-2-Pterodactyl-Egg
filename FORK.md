@@ -12,9 +12,11 @@ German version: [FORK.de.md](FORK.de.md)
 | Runtime image | `ghcr.io/meigrafd/se2online-pulsar:latest`, built by `.github/workflows/publish-image.yml`. The entrypoint fetches the start script from this fork. |
 | `run-se2online-pulsar.sh` | Safe Steam login, console log mirroring, clean stop (see below). |
 | `Y51_SE2Online/` | Current SE2 Online plugin (upstream egg: 0.18.3) with the Linux headless changes, kept up to date by a GitHub Action and shipped in the image. |
-| `.github/workflows/update-plugin.yml` | Checks every 15 minutes for a new SE2 Online version, updates `Y51_SE2Online/` and builds a new image. |
+| `.github/workflows/update-plugin.yml` | Checks every 15 minutes for a new SE2 Online version and new LinuxCompat commits, updates `Y51_SE2Online/` and `linux-compat2/` and builds a new image. |
 | `tools/update-se2online-plugin.sh` | Updates a plugin folder to the latest SE2 Online version (used by the workflow; also usable by hand on the host). |
 | `patches/se2online-linux-headless.patch` | The Linux headless changes as a patch against the current SE2 Online version. |
+| `linux-compat2/` | LinuxCompat source ([CometWorks/linux-compat2](https://github.com/CometWorks/linux-compat2)) plus the local fixes, shipped in the image. |
+| `tools/update-linux-compat.sh`, `patches/linux-compat/` | Updates `linux-compat2/` from upstream and applies fixes that upstream has not released yet (e.g. after a game update). |
 
 ## Setup
 
@@ -57,9 +59,18 @@ Players can only join with **exactly** the server's SE2 Online version, so the s
 
 **If the workflow fails:** usually the Linux patch no longer fits the new upstream code, or upstream added engine components that the patch must register. Nothing is changed and the server keeps the previous version; GitHub sends a notification. The patch then has to be ported by hand (apply with rejects, fix, regenerate `patches/…` and the copy embedded in `tools/update-se2online-plugin.sh`).
 
-**Opt out:** set the environment variable `SE2_PLUGIN_SYNC=0` for a server to keep a hand-managed plugin folder.
+**Opt out:** set the environment variable `SE2_PLUGIN_SYNC=0` for a server to keep hand-managed `Y51_SE2Online` and `CometWorks/linux-compat2` folders.
 
 **Rollback:** run the old image tag (`ghcr.io/meigrafd/se2online-pulsar:plugin-<version>`) as the server's Docker image, or stop the server and move a `Y51_SE2Online.bak-…` folder back with `SE2_PLUGIN_SYNC=0`.
+
+### LinuxCompat
+
+LinuxCompat makes SE2 run on Linux; Pulsar compiles it from source on every start. SteamCMD updates the game on every start too, and a game update can change interfaces that LinuxCompat implements. Pulsar then stops with `Failed to build LinuxCompat … does not implement interface member …` until LinuxCompat is adapted.
+
+- The same workflow keeps `linux-compat2/` current: it downloads [CometWorks/linux-compat2](https://github.com/CometWorks/linux-compat2) (`main`, or the input `linux_compat_ref`) and applies the patches in `patches/linux-compat/`.
+- The image carries it in `/opt/se2online/linux-compat2`; the start script replaces `CometWorks/linux-compat2` in the volume when it differs (backup `linux-compat2.bak-<version>-<date>`, newest 3).
+- **When a game update breaks LinuxCompat** and upstream has no fix yet: put the fix as a patch (paths `a/ClientPlugin/…`, e.g. from an open upstream pull request: `gh pr diff <number> -R CometWorks/linux-compat2`) into `patches/linux-compat/` and push. The next workflow run builds a new image; restart the server.
+- Once upstream contains the fix, the patch applies in reverse; the tool then skips it and reports that it can be deleted. A patch that fits neither way makes the workflow fail and nothing changes.
 
 ## Plugin changes
 
@@ -103,8 +114,10 @@ Steps: download and compare versions → stop if upstream added unknown engine c
 | `Invalid Password` although it is correct | Check for special characters (see above) |
 | Server stays on "Starting" | First start with a new world takes long; check that the current start script is used |
 | `Killed` on stop | Normal, this is how Pulsar exits. The world is saved first (`durable native save completed`) |
+| Exit code 1 right after `SteamAPI_Init`; `pulsar/Modern/info.log` shows `Failed to build LinuxCompat` | A game update changed LinuxCompat's interfaces, see [LinuxCompat](#linuxcompat) |
 
 ## Licenses
 
 - Egg: MIT, see [LICENSE](LICENSE).
 - SE2 Online: see [Y51_SE2Online/LICENSE](Y51_SE2Online/LICENSE). Modifying and redistributing is allowed, but only free of charge and with the license text included.
+- LinuxCompat: AGPL-3.0, see [linux-compat2/LICENSE](linux-compat2/LICENSE); the local changes are in `patches/linux-compat/`.

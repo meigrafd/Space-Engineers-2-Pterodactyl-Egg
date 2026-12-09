@@ -1,10 +1,11 @@
 name: Update SE2 Online plugin
 
-# Checks yellow5111/SE2Online for a new plugin version, applies the Linux
-# headless patch, commits the result and builds a new runtime image.
-# Servers pick up the new plugin on their next restart.
+# Checks yellow5111/SE2Online for a new plugin version and applies the Linux
+# headless patch, and checks CometWorks/linux-compat2 for new commits and
+# applies the local fixes from patches/linux-compat/. Commits the result and
+# builds a new runtime image. Servers pick up both on their next restart.
 #
-# If the patch no longer fits a new upstream version, this workflow fails
+# If a patch no longer fits a new upstream version, this workflow fails
 # (GitHub sends a notification) and nothing is changed.
 
 on:
@@ -16,12 +17,16 @@ on:
         description: "SE2Online branch, tag or commit"
         default: main
         required: true
+      linux_compat_ref:
+        description: "LinuxCompat (CometWorks/linux-compat2) branch, tag or full commit id"
+        default: main
+        required: true
       force:
-        description: "Reinstall even if the version is unchanged or upstream added new engine components"
+        description: "Reinstall the plugin even if the version is unchanged or upstream added new engine components"
         type: boolean
         default: false
       rebuild:
-        description: "Build the image even if the plugin did not change"
+        description: "Build the image even if nothing changed"
         type: boolean
         default: false
 
@@ -51,21 +56,37 @@ jobs:
           # shellcheck disable=SC2086
           bash tools/update-se2online-plugin.sh -y $FORCE . "$REF"
           rm -rf Y51_SE2Online.bak-*
+      - name: Update LinuxCompat folder
+        env:
+          REF: ${{ inputs.linux_compat_ref || 'main' }}
+        run: bash tools/update-linux-compat.sh . "$REF"
       - name: Commit and push
         id: commit
         run: |
-          if [[ -z "$(git status --porcelain -- Y51_SE2Online)" ]]; then
-            echo "Plugin unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
+          parts=()
+          if [[ -n "$(git status --porcelain -- Y51_SE2Online)" ]]; then
+            version="$(sed -n 's/.*Version = "\([0-9.]*\)".*/\1/p' Y51_SE2Online/CurrentBundle.cs | head -1)"
+            parts+=("SE2 Online plugin to $version")
+          fi
+          if [[ -n "$(git status --porcelain -- linux-compat2)" ]]; then
+            lc_version="$(sed -n 's/^version=//p' linux-compat2/.source)"
+            lc_commit="$(sed -n 's/^commit=//p' linux-compat2/.source | cut -c1-7)"
+            lc_patches="$(grep -c '^patch=' linux-compat2/.source || true)"
+            parts+=("LinuxCompat to $lc_version ($lc_commit, $lc_patches local patches)")
+          fi
+          if (( ${#parts[@]} == 0 )); then
+            echo "Plugin and LinuxCompat unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          version="$(sed -n 's/.*Version = "\([0-9.]*\)".*/\1/p' Y51_SE2Online/CurrentBundle.cs | head -1)"
+          message="Update ${parts[0]}"
+          if (( ${#parts[@]} > 1 )); then message="$message and ${parts[1]}"; fi
           git config user.name "${{ github.repository_owner }}"
           git config user.email "${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com"
-          git add -A Y51_SE2Online
-          git commit -q -m "Update SE2 Online plugin to $version"
+          git add -A Y51_SE2Online linux-compat2
+          git commit -q -m "$message"
           git push origin HEAD:main
-          echo "Plugin updated to $version." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$message." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
   image:
