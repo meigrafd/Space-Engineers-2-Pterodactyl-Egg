@@ -8,8 +8,12 @@ set -Eeuo pipefail
 # A local patch carries a fix that upstream has not released yet (for example
 # after a game update changed an interface). Once upstream contains the same
 # change, the patch no longer applies forward but applies in reverse: it is
-# then skipped and can be deleted. A patch that fits neither way stops the
-# update and leaves <dir>/linux-compat2 untouched.
+# then skipped and can be deleted. A patch whose header names an upstream pull
+# request (a line "Upstream-PR: owner/repo#123" before the first "diff") is
+# also skipped once that pull request is merged, even if upstream merged a
+# changed version of it. A patch that fits none of this stops the update and
+# leaves <dir>/linux-compat2 untouched. GITHUB_TOKEN is used for the pull
+# request lookup if set.
 #
 # Usage: update-linux-compat.sh [-k] <dir> [ref]
 #   <dir>  folder that contains (or will contain) linux-compat2, e.g. the repo
@@ -27,6 +31,16 @@ REF="${2:-main}"
 DEST="$DEST_PARENT/linux-compat2"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
+# pr_merged <owner/repo#number>: true if GitHub reports the pull request as merged.
+pr_merged() {
+  local repo="${1%#*}" number="${1##*#}" body
+  local -a auth=()
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then auth=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+  body="$(curl -fsSL --retry 3 "${auth[@]}" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$repo/pulls/$number")" || return 1
+  grep -q '"merged": *true' <<<"$body"
+}
+
 for c in curl tar patch git sed; do command -v "$c" >/dev/null || fail "$c is required"; done
 [[ -d "$DEST_PARENT" ]] || fail "$DEST_PARENT does not exist"
 
@@ -55,7 +69,10 @@ APPLIED=() SKIPPED=()
 shopt -s nullglob
 for p in "$PATCH_DIR"/*.patch; do
   name="$(basename "$p")"
-  if (cd "$STAGE" && patch -p1 -s -f --dry-run < "$p" >/dev/null 2>&1); then
+  upstream_pr="$(sed -n '/^diff /q; s/^Upstream-PR: *\([^ ]*\).*/\1/p' "$p" | head -1)"
+  if [[ -n "$upstream_pr" ]] && pr_merged "$upstream_pr"; then
+    SKIPPED+=("$name"); echo "Skipped $name: $upstream_pr is merged upstream (the patch can be deleted)"
+  elif (cd "$STAGE" && patch -p1 -s -f --dry-run < "$p" >/dev/null 2>&1); then
     (cd "$STAGE" && patch -p1 -s -f --no-backup-if-mismatch < "$p")
     APPLIED+=("$name"); echo "Applied $name"
   elif (cd "$STAGE" && patch -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1); then

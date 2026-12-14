@@ -57,8 +57,13 @@ jobs:
           bash tools/update-se2online-plugin.sh -y $FORCE . "$REF"
           rm -rf Y51_SE2Online.bak-*
       - name: Update LinuxCompat folder
+        id: linux_compat
+        # A failure here must not hold back a plugin update; it is reported
+        # at the end of the job instead.
+        continue-on-error: true
         env:
           REF: ${{ inputs.linux_compat_ref || 'main' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash tools/update-linux-compat.sh . "$REF"
       - name: Commit and push
         id: commit
@@ -88,10 +93,16 @@ jobs:
           git push origin HEAD:main
           echo "$message." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Report LinuxCompat failure
+        if: steps.linux_compat.outcome == 'failure'
+        run: |
+          echo "LinuxCompat update failed: a patch in patches/linux-compat/ no longer fits. See the step log." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   image:
     needs: update
-    if: needs.update.outputs.changed == 'true' || inputs.rebuild
+    # Also build when the update job failed late (LinuxCompat) after committing a plugin update.
+    if: always() && (needs.update.outputs.changed == 'true' || inputs.rebuild)
     uses: ./.github/workflows/publish-image.yml
     permissions:
       contents: read

@@ -69,8 +69,8 @@ LinuxCompat makes SE2 run on Linux; Pulsar compiles it from source on every star
 
 - The same workflow keeps `linux-compat2/` current: it downloads [CometWorks/linux-compat2](https://github.com/CometWorks/linux-compat2) (`main`, or the input `linux_compat_ref`) and applies the patches in `patches/linux-compat/`.
 - The image carries it in `/opt/se2online/linux-compat2`; the start script replaces `CometWorks/linux-compat2` in the volume when it differs (backup `linux-compat2.bak-<version>-<date>`, newest 3).
-- **When a game update breaks LinuxCompat** and upstream has no fix yet: put the fix as a patch (paths `a/ClientPlugin/…`, e.g. from an open upstream pull request: `gh pr diff <number> -R CometWorks/linux-compat2`) into `patches/linux-compat/` and push. The next workflow run builds a new image; restart the server.
-- Once upstream contains the fix, the patch applies in reverse; the tool then skips it and reports that it can be deleted. A patch that fits neither way makes the workflow fail and nothing changes.
+- **When a game update breaks LinuxCompat** and upstream has no fix yet: put the fix as a patch (paths `a/ClientPlugin/…`, e.g. from an open upstream pull request: `gh pr diff <number> -R CometWorks/linux-compat2`) into `patches/linux-compat/` and push. Start the patch with a line `Upstream-PR: CometWorks/linux-compat2#<number>` (see [patches/linux-compat/README.md](patches/linux-compat/README.md)). The next workflow run builds a new image; restart the server.
+- Once that pull request is merged, or upstream contains the fix unchanged, the tool skips the patch and reports that it can be deleted. A patch that fits none of this makes the workflow fail (LinuxCompat stays as it is; SE2 Online plugin updates still go through).
 
 ## Plugin changes
 
