@@ -297,6 +297,7 @@ internal static class MpMenu
         PlayerInteraction.Tick();
         PassengerSeats.Tick();
         AudioWatchdog.Tick();
+        KeenNetcode.PlayerAudio.Tick();
         FactionPopups.Tick();
         JoinPresence.Tick(Joined && ClientWorld.Progress.Stage == Sync.JoinStage.Playing);
         if (Joined && ClientWorld.Progress.Stage == Sync.JoinStage.Playing) TrackJoinedServer();
@@ -598,6 +599,12 @@ internal static class MpMenu
     public static void RememberSkippedUpdate(string version) => Queue(() =>
     {
         Settings.SkippedUpdate = version;
+        WriteSettingsFile();
+    });
+
+    public static void RememberPulsarNotice() => Queue(() =>
+    {
+        Settings.PulsarNoticeShown = true;
         WriteSettingsFile();
     });
 
